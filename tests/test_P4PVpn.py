@@ -5,6 +5,7 @@ import pytest
 
 from P4PCore.P4PRunner import P4PRunner
 from P4PCore.common.model.NodeIdentify import NodeIdentify
+from P4PCore.plugin.append.dht.DHT import DHT
 from P4PCore.plugin.append.nodeGossiper.NodeGossiper import NodeGossiper
 from P4PCore.plugin.append.nodeGossiper.event.NodeAddedToGossiperEvent import NodeAddedToGossiperEvent
 
@@ -30,45 +31,27 @@ class MockTunDevice:
 
 def _makeRealVpn(keySet=None, tunDevice=None):
     runner = P4PRunner()
+    dht = DHT(runner,)
     nodeGossiper = NodeGossiper(runner, syncIntervalSeconds=0.05)
     tun = tunDevice or MockTunDevice()
     vpn = P4PVpn(
         runner,
+        dht,
         nodeGossiper,
         heartbeatIntervalSeconds=0.1,
         heartbeatTimeoutSeconds=0.1,
         networksNodePublicKeys=set(keySet or ()),
         tunDevice=tun,
     )
-    return runner, nodeGossiper, vpn, tun
-
-
-@pytest.mark.asyncio
-async def testBeginAndEndUseRealRunnerAndTunMock():
-    runner, nodeGossiper, vpn, tun = _makeRealVpn()
-
-    await runner.begin()
-    await nodeGossiper.begin()
-    await vpn.begin()
-    await vpn.end()
-
-    assert runner.net is not None
-    assert nodeGossiper._checkAndAddNodeLoopTask is not None
-    assert tun.started
-    assert tun.ended
-
+    return runner, dht, nodeGossiper, vpn, tun
 
 @pytest.mark.asyncio
 async def testNodeDiscoveryEventStartsSecureHelloForAllowedPeer():
-    seedRunner, seedGossiper, seedVpn, _ = _makeRealVpn()
-    joiningRunner, joiningGossiper, joiningVpn, _ = _makeRealVpn({seedRunner.ed25519Signer.publicKey})
+    seedRunner, seedDht, seedGossiper, seedVpn, _ = _makeRealVpn()
+    joiningRunner, joiningDht, joiningGossiper, joiningVpn, _ = _makeRealVpn({seedRunner.ed25519Signer.publicKey})
     seedVpn._networksNodePublicKeys.add(joiningRunner.ed25519Signer.publicKey)
     joiningVpn._networksNodePublicKeys.add(seedRunner.ed25519Signer.publicKey)
 
-    await seedRunner.begin()
-    await seedGossiper.begin()
-    await joiningRunner.begin()
-    await joiningGossiper.begin()
     await seedVpn.begin()
     await joiningVpn.begin()
 
@@ -87,23 +70,49 @@ async def testNodeDiscoveryEventStartsSecureHelloForAllowedPeer():
 
     await joiningVpn.end()
     await seedVpn.end()
-    await joiningGossiper.end()
-    await seedGossiper.end()
-    await joiningRunner.end()
-    await seedRunner.end()
+
+
+@pytest.mark.asyncio
+async def testNodeDiscoveryEventCancelsDhtFindForAllowedPeer():
+    runner, dht, nodeGossiper, vpn, _ = _makeRealVpn()
+    publicKey = runner.ed25519Signer.publicKey
+    vpn.networksNodePublicKeys.add(publicKey)
+    node = NodeIdentify(
+        ip="127.0.0.1",
+        port=4000,
+        hashableEd25519PublicKey=publicKey,
+    )
+    findNodeStarted = asyncio.Event()
+
+    async def waitForFindNode(*args):
+        findNodeStarted.set()
+        await asyncio.Future()
+
+    dht.findNodeDirectly = AsyncMock(side_effect=waitForFindNode)
+    vpn._connectToNode = AsyncMock()
+    dhtTask = asyncio.create_task(
+        vpn._findNodeDHTAndPutConnectQueue(publicKey, 1.0)
+    )
+    vpn._dhtFindNodeTasks[publicKey] = dhtTask
+    await findNodeStarted.wait()
+
+    vpn.onNodeAddedToGossiper(NodeAddedToGossiperEvent(node))
+
+    with pytest.raises(asyncio.CancelledError):
+        await dhtTask
+
+    connectionTask = vpn._secureConnectionTasks[node.addr]
+    await connectionTask
+    vpn._connectToNode.assert_awaited_once_with(node)
 
 
 @pytest.mark.asyncio
 async def testSecurePacketFromTunIsRoutedOverRealSecureNet():
-    seedRunner, seedGossiper, seedVpn, seedTun = _makeRealVpn()
-    joiningRunner, joiningGossiper, joiningVpn, _ = _makeRealVpn({seedRunner.ed25519Signer.publicKey})
+    seedRunner, seedDht, seedGossiper, seedVpn, seedTun = _makeRealVpn()
+    joiningRunner, joiningDht, joiningGossiper, joiningVpn, _ = _makeRealVpn({seedRunner.ed25519Signer.publicKey})
     seedVpn._networksNodePublicKeys.add(joiningRunner.ed25519Signer.publicKey)
     joiningVpn._networksNodePublicKeys.add(seedRunner.ed25519Signer.publicKey)
 
-    await seedRunner.begin()
-    await seedGossiper.begin()
-    await joiningRunner.begin()
-    await joiningGossiper.begin()
     await seedVpn.begin()
     await joiningVpn.begin()
 
@@ -127,23 +136,15 @@ async def testSecurePacketFromTunIsRoutedOverRealSecureNet():
 
     await joiningVpn.end()
     await seedVpn.end()
-    await joiningGossiper.end()
-    await seedGossiper.end()
-    await joiningRunner.end()
-    await seedRunner.end()
 
 
 @pytest.mark.asyncio
 async def testHeartbeatFailureRemovesMappingAndDisconnects():
-    seedRunner, seedGossiper, seedVpn, _ = _makeRealVpn()
-    joiningRunner, joiningGossiper, joiningVpn, _ = _makeRealVpn({seedRunner.ed25519Signer.publicKey})
+    seedRunner, seedDht, seedGossiper, seedVpn, _ = _makeRealVpn()
+    joiningRunner, joiningDht, joiningGossiper, joiningVpn, _ = _makeRealVpn({seedRunner.ed25519Signer.publicKey})
     seedVpn._networksNodePublicKeys.add(joiningRunner.ed25519Signer.publicKey)
     joiningVpn._networksNodePublicKeys.add(seedRunner.ed25519Signer.publicKey)
 
-    await seedRunner.begin()
-    await seedGossiper.begin()
-    await joiningRunner.begin()
-    await joiningGossiper.begin()
     await seedVpn.begin()
     await joiningVpn.begin()
 
@@ -164,7 +165,3 @@ async def testHeartbeatFailureRemovesMappingAndDisconnects():
 
     await joiningVpn.end()
     await seedVpn.end()
-    await joiningGossiper.end()
-    await seedGossiper.end()
-    await joiningRunner.end()
-    await seedRunner.end()

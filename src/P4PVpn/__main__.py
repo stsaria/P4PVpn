@@ -12,6 +12,7 @@ from P4PCore.P4PRunner import P4PRunner
 from P4PCore.common.model.Ed25519Signer import Ed25519Signer
 from P4PCore.common.model.HashableEd25519PublicKey import HashableEd25519PublicKey
 from P4PCore.common.model.NodeIdentify import NodeIdentify
+from P4PCore.plugin.append.dht.DHT import DHT
 from P4PCore.plugin.append.nodeGossiper.NodeGossiper import NodeGossiper
 from P4PCore.plugin.append.nodeGossiper.util.NodeIdentifyConverter import bytesToNodeIdentify, nodeIdentifyToBytes
 
@@ -86,15 +87,18 @@ def _parsePrivateKey(value:str) -> Ed25519Signer:
         ) from e
 
 
-def _nodeFromConfig(value:dict) -> NodeIdentify:
-    try:
-        return NodeIdentify(
-            ip=value["ip"],
-            port=int(value["port"]),
-            hashableEd25519PublicKey=_parsePublicKey(value["publicKey"]),
-        )
-    except (KeyError, TypeError, ValueError, argparse.ArgumentTypeError) as e:
-        raise ValueError("Invalid node entry. Expected ip, port and publicKey.") from e
+def _parseBootstrapNode(value:object) -> tuple[str, int]:
+    if (
+        not isinstance(value, (list, tuple))
+        or len(value) != 2
+        or not isinstance(value[0], str)
+        or not value[0]
+        or isinstance(value[1], bool)
+        or not isinstance(value[1], int)
+        or not 1 <= value[1] <= 65535
+    ):
+        raise ValueError("Invalid bootstrap node. Expected [host, port].")
+    return value[0], value[1]
 
 
 def _loadJson(path:Path) -> dict:
@@ -177,7 +181,6 @@ def createArgumentParser() -> argparse.ArgumentParser:
     parser.add_argument("--tunName", default="tun0")
     parser.add_argument("--nodeStateIntervalSeconds", type=float, default=10.0)
     parser.add_argument("--bootstrapNode", action="append", type=_parseAddr, default=[])
-    parser.add_argument("--bootstrapNodePublicKey", action="append", type=_parsePublicKey, default=[])
     parser.add_argument("--peerPublicKey", action="append", type=_parsePublicKey, default=[])
     parser.add_argument("--privateKey", type=_parsePrivateKey, default=None)
     parser.add_argument("--listenHostV4", default="0.0.0.0")
@@ -218,7 +221,10 @@ def _applyConfig(args:argparse.Namespace) -> argparse.Namespace:
         args.privateKeyFile = Path(config["privateKeyFile"])
     if "nodeStateFile" in config:
         args.nodeStateFile = Path(config["nodeStateFile"])
-    args.bootstrapNodes = [_nodeFromConfig(node) for node in config.get("bootstrapNodes", [])]
+    args.bootstrapNodes = [
+        _parseBootstrapNode(addr)
+        for addr in config.get("bootstrapNodes", [])
+    ]
     args.peerPublicKey = [
         _parsePublicKey(publicKey)
         for publicKey in config.get("vpnPeerNodes", [])
@@ -239,28 +245,14 @@ async def amain(
     onVpnCreated:Callable[[P4PVpn], None] | None=None,
 ) -> None:
     _ensureConfigFile(args.configFile)
+    args = _applyConfig(args)
     if args.nodeStateIntervalSeconds <= 0:
         raise ValueError("nodeStateIntervalSeconds > 0")
-    args = _applyConfig(args)
     if args.privateKey is None:
         args.privateKey = _loadOrGeneratePrivateKey(args.privateKeyFile)
     configBootstrapNodes = getattr(args, "bootstrapNodes", [])
     stateNodes = _loadNodes(args.nodeStateFile)
-    if len(args.bootstrapNode) != len(args.bootstrapNodePublicKey):
-        raise ValueError("Each bootstrapNode must have a bootstrapNodePublicKey.")
-    bootstrapNodes = set(configBootstrapNodes)
-    bootstrapNodes.update(
-        NodeIdentify(
-            ip=addr[0],
-            port=addr[1],
-            hashableEd25519PublicKey=publicKey,
-        )
-        for addr, publicKey in zip(args.bootstrapNode, args.bootstrapNodePublicKey)
-    )
-    registeredNodes = stateNodes | bootstrapNodes
-    publicKeys = set(args.peerPublicKey) | {
-        node.hashableEd25519PublicKey for node in bootstrapNodes
-    }
+    bootstrapNodes = set(configBootstrapNodes) | set(args.bootstrapNode)
 
     logging.basicConfig(
         level=getattr(logging, args.logLevel),
@@ -278,19 +270,25 @@ async def amain(
         ed25519Signer=args.privateKey,
         netV4ListeningAddr=(args.listenHostV4, args.listenPort),
         netV6ListeningAddr=(args.listenHostV6, args.listenPort),
-        magic=args.magicStr
+        magic=args.magicStr.encode()
+    )
+    dht = DHT(
+        runner,
+        bootstrapNodes
     )
     nodeGossiper = NodeGossiper(
-        runner
+        runner,
+        bootstrapNodes=bootstrapNodes
     )
-    for node in registeredNodes:
+    for node in stateNodes:
         nodeGossiper.addNode(node, pingAndAddCallback=lambda _: None)
     vpn = P4PVpn(
         runner,
+        dht,
         nodeGossiper,
         heartbeatIntervalSeconds=args.heartbeatIntervalSeconds,
         heartbeatTimeoutSeconds=args.heartbeatTimeoutSeconds,
-        networksNodePublicKeys=publicKeys,
+        networksNodePublicKeys=args.peerPublicKey,
         tunDevice=tunDevice,
         tunName=args.tunName,
     )

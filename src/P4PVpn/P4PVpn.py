@@ -4,6 +4,7 @@ import struct
 import uuid
 
 from P4PCore.P4PRunner import P4PRunner
+from P4PCore.plugin.append.dht.DHT import DHT
 from P4PCore.plugin.append.nodeGossiper.NodeGossiper import NodeGossiper
 from P4PCore.core.abstract.NetHandler import NetHandler
 from P4PCore.common.model.HashableEd25519PublicKey import HashableEd25519PublicKey
@@ -25,10 +26,12 @@ class P4PVpn(NetHandler):
     def __init__(
         self,
         runner:P4PRunner,
+        dht:DHT,
         nodeGossiper:NodeGossiper,
         heartbeatIntervalSeconds:float=5.0,
         heartbeatTimeoutSeconds:float=5.0,
         heartbeatAcceptFailureCount:int=3,
+        dhtFindNodeRetryIntervalSeconds:float=1.0,
         networksNodePublicKeys:set[HashableEd25519PublicKey] | None=None,
         tunDevice:LinuxTunDevice | None=None,
         tunName:str="tun0"
@@ -39,15 +42,20 @@ class P4PVpn(NetHandler):
             raise ValueError("heartbeatTimeoutSeconds > 0")
         if heartbeatAcceptFailureCount <= 0:
             raise ValueError("heartbeatAcceptFailureCount > 0")
+        if dhtFindNodeRetryIntervalSeconds < 0:
+            raise ValueError("dhtFindNodeRetryIntervalSeconds >= 0")
 
         self._runner:P4PRunner = runner
+        self._dht = dht
         self._nodeGossiper:NodeGossiper = nodeGossiper
         self._networksNodePublicKeys:set[HashableEd25519PublicKey] = set(networksNodePublicKeys or ())
         self._heartbeatIntervalSeconds:float = heartbeatIntervalSeconds
         self._heartbeatTimeoutSeconds:float = heartbeatTimeoutSeconds
         self._heartbeatAcceptFailureCount:int = heartbeatAcceptFailureCount
+        self._dhtFindNodeRetryIntervalSeconds:float = dhtFindNodeRetryIntervalSeconds
         self._heartbeatTasks:dict[tuple[str, int], Task[None]] = {}
         self._secureConnectionTasks:dict[tuple[str, int], Task[None]] = {}
+        self._dhtFindNodeTasks:dict[HashableEd25519PublicKey, Task[None]] = {}
         self._virtualIpToNode:dict[str, NodeIdentify] = {}
         self._receivedFragments:dict[
             tuple[tuple[str, int], bytes],
@@ -88,6 +96,8 @@ class P4PVpn(NetHandler):
             node.port,
             node.hashableEd25519PublicKey.publicKeyBytes.hex(),
         )
+        if dhtTask := self._dhtFindNodeTasks.get(node.hashableEd25519PublicKey):
+            dhtTask.cancel()
         task = asyncio.create_task(self._connectToNode(node))
         self._secureConnectionTasks[node.addr] = task
         task.add_done_callback(
@@ -125,7 +135,6 @@ class P4PVpn(NetHandler):
 
         if e.addr in self._heartbeatTasks:
             return
-
         task = asyncio.create_task(self._heartbeat(node))
         self._heartbeatTasks[e.addr] = task
         task.add_done_callback(
@@ -258,13 +267,34 @@ class P4PVpn(NetHandler):
             self._receivedFragments.pop(fragmentKey, None)
         self._tunDevice.write(data)
 
+    async def _findNodeDHTAndPutConnectQueue(self, publicKey:HashableEd25519PublicKey, retryIntervalSeconds:float) -> None:
+        node = await self._dht.findNodeDirectly(publicKey, retryIntervalSeconds)
+        if node.addr in self._secureConnectionTasks:
+            return
+        task = asyncio.create_task(self._connectToNode(node))
+        self._secureConnectionTasks[node.addr] = task
+        task.add_done_callback(
+            lambda completedTask, addr=node.addr: self._secureConnectionTasks.pop(addr, None)
+            if self._secureConnectionTasks.get(addr) is completedTask
+            else None
+        )
+
     async def begin(self) -> None:
         await self._runner.begin()
+        await self._dht.begin()
         await self._nodeGossiper.begin()
         self._tunDevice.begin()
+        for pK in self._networksNodePublicKeys:
+            task = asyncio.create_task(self._findNodeDHTAndPutConnectQueue(pK, self._dhtFindNodeRetryIntervalSeconds))
+            self._dhtFindNodeTasks[pK] = task
+            task.add_done_callback(
+                lambda completedTask, pK=pK: self._secureConnectionTasks.pop(pK, None)
+                if self._secureConnectionTasks.get(pK) is completedTask
+                else None
+            )
 
     async def end(self) -> None:
-        tasks = tuple(self._heartbeatTasks.values()) + tuple(self._secureConnectionTasks.values())
+        tasks = tuple(self._heartbeatTasks.values()) + tuple(self._secureConnectionTasks.values()) + tuple(self._dhtFindNodeTasks.values())
         self._heartbeatTasks.clear()
         self._secureConnectionTasks.clear()
         for task in tasks:
@@ -273,4 +303,5 @@ class P4PVpn(NetHandler):
             await asyncio.gather(*tasks, return_exceptions=True)
         self._tunDevice.end()
         await self._nodeGossiper.end()
+        await self._dht.end()
         await self._runner.end()

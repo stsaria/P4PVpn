@@ -1,3 +1,5 @@
+import json
+
 import pytest
 
 from P4PCore.common.model.HashableEd25519PublicKey import HashableEd25519PublicKey
@@ -5,6 +7,7 @@ from P4PCore.common.model.NodeIdentify import NodeIdentify
 
 from P4PVpn.__main__ import (
     _applyConfig,
+    amain,
     _loadNodes,
     _loadOrGeneratePrivateKey,
     _saveNodes,
@@ -19,18 +22,11 @@ def testArgumentParserAcceptsMultipleBootstrapNodesAndPublicKeys():
         "[::1]:4000",
         "--bootstrapNode",
         "127.0.0.1:5000",
-        "--bootstrapNodePublicKey",
-        "00" * 32,
-        "--bootstrapNodePublicKey",
-        "11" * 32,
         "--peerPublicKey",
         "22" * 32,
     ])
 
     assert args.bootstrapNode == [("::1", 4000), ("127.0.0.1", 5000)]
-    assert len(args.bootstrapNodePublicKey) == 2
-    assert args.bootstrapNodePublicKey[0].publicKeyBytes == bytes(32)
-    assert args.bootstrapNodePublicKey[1].publicKeyBytes == bytes([0x11]) * 32
     assert args.peerPublicKey[0].publicKeyBytes == bytes([0x22]) * 32
 
 
@@ -71,6 +67,45 @@ def testConfigPeerNodesContainOnlyPublicKeys(tmp_path):
     assert [key.publicKeyBytes for key in args.peerPublicKey] == [
         bytes([0x33]) * 32
     ]
+
+
+def testConfigBootstrapNodesAreValidated(tmp_path):
+    configPath = tmp_path / "config.json"
+    configPath.write_text(
+        '{"bootstrapNodes": [["127.0.0.1", 4000]]}',
+        encoding="utf-8",
+    )
+    args = createArgumentParser().parse_args(["--configFile", str(configPath)])
+
+    assert _applyConfig(args).bootstrapNodes == [("127.0.0.1", 4000)]
+
+    configPath.write_text(
+        '{"bootstrapNodes": [["127.0.0.1", 70000]]}',
+        encoding="utf-8",
+    )
+    args = createArgumentParser().parse_args(["--configFile", str(configPath)])
+
+    with pytest.raises(ValueError, match="Invalid bootstrap node"):
+        _applyConfig(args)
+
+
+@pytest.mark.asyncio
+async def testConfiguredNodeStateIntervalMustBePositive(tmp_path):
+    privateKeyPath = tmp_path / "private-key"
+    configPath = tmp_path / "config.json"
+    configPath.write_text(
+        json.dumps({
+            "nodeStateIntervalSeconds": 0,
+            "privateKeyFile": str(privateKeyPath),
+        }),
+        encoding="utf-8",
+    )
+    args = createArgumentParser().parse_args(["--configFile", str(configPath)])
+
+    with pytest.raises(ValueError, match="nodeStateIntervalSeconds > 0"):
+        await amain(args)
+
+    assert not privateKeyPath.exists()
 
 
 def testPrivateKeyIsGeneratedAndReused(tmp_path):
