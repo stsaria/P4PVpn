@@ -281,7 +281,7 @@ async def amain(
         bootstrapNodes=bootstrapNodes
     )
     for node in stateNodes:
-        nodeGossiper.addNode(node, pingAndAddCallback=lambda _: None)
+        nodeGossiper.addNode(node, pingAndAddCallback=lambda: None)
     vpn = P4PVpn(
         runner,
         dht,
