@@ -48,12 +48,6 @@ def testArgumentParserAcceptsTunName():
     assert args.tunName == "p4p0"
 
 
-def testArgumentParserAcceptsGui():
-    args = createArgumentParser().parse_args(["--gui"])
-
-    assert args.gui
-
-
 def testConfigPeerNodesContainOnlyPublicKeys(tmp_path):
     configPath = tmp_path / "config.json"
     configPath.write_text(

@@ -170,11 +170,6 @@ def _saveNodes(path:Path, nodes:set[NodeIdentify]) -> None:
 
 def createArgumentParser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Run a P4P IPv6 overlay VPN.")
-    parser.add_argument(
-        "--gui",
-        action="store_true",
-        help="Run the TUN send/receive simulation GUI.",
-    )
     parser.add_argument("--configFile", type=Path, default=Path("p4pvpn-config.json"))
     parser.add_argument("--nodeStateFile", type=Path, default=Path("p4pvpn-nodes.json"))
     parser.add_argument("--privateKeyFile", type=Path, default=Path("p4pvpn-private-key"))

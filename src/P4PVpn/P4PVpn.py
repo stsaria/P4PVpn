@@ -288,8 +288,8 @@ class P4PVpn(NetHandler):
             task = asyncio.create_task(self._findNodeDHTAndPutConnectQueue(pK, self._dhtFindNodeRetryIntervalSeconds))
             self._dhtFindNodeTasks[pK] = task
             task.add_done_callback(
-                lambda completedTask, pK=pK: self._secureConnectionTasks.pop(pK, None)
-                if self._secureConnectionTasks.get(pK) is completedTask
+                lambda completedTask, pK=pK: self._dhtFindNodeTasks.pop(pK, None)
+                if self._dhtFindNodeTasks.get(pK) is completedTask
                 else None
             )
 

@@ -107,9 +107,41 @@ async def testNodeDiscoveryEventCancelsDhtFindForAllowedPeer():
 
 
 @pytest.mark.asyncio
+async def testCompletedDhtFindTaskIsRemoved():
+    runner, dht, nodeGossiper, vpn, _ = _makeRealVpn()
+    publicKey = runner.ed25519Signer.publicKey
+    vpn.networksNodePublicKeys.add(publicKey)
+    node = NodeIdentify(
+        ip="127.0.0.1",
+        port=4000,
+        hashableEd25519PublicKey=publicKey,
+    )
+    runner.begin = AsyncMock()
+    dht.begin = AsyncMock()
+    dht.findNodeDirectly = AsyncMock(return_value=node)
+    nodeGossiper.begin = AsyncMock()
+    vpn._connectToNode = AsyncMock()
+
+    await vpn.begin()
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+
+    assert publicKey not in vpn._dhtFindNodeTasks
+    vpn._connectToNode.assert_awaited_once_with(node)
+
+    await vpn.end()
+
+
+@pytest.mark.asyncio
 async def testSecurePacketFromTunIsRoutedOverRealSecureNet():
     seedRunner, seedDht, seedGossiper, seedVpn, seedTun = _makeRealVpn()
-    joiningRunner, joiningDht, joiningGossiper, joiningVpn, _ = _makeRealVpn({seedRunner.ed25519Signer.publicKey})
+    joiningRunner, joiningDht, joiningGossiper, joiningVpn, _ = _makeRealVpn(
+        {seedRunner.ed25519Signer.publicKey}
+    )
+    seedVpn._heartbeatIntervalSeconds = 1.0
+    seedVpn._heartbeatTimeoutSeconds = 1.0
+    joiningVpn._heartbeatIntervalSeconds = 1.0
+    joiningVpn._heartbeatTimeoutSeconds = 1.0
     seedVpn._networksNodePublicKeys.add(joiningRunner.ed25519Signer.publicKey)
     joiningVpn._networksNodePublicKeys.add(seedRunner.ed25519Signer.publicKey)
 
@@ -130,9 +162,8 @@ async def testSecurePacketFromTunIsRoutedOverRealSecureNet():
 
     joiningVpn._onTunPacket(destIp, payload)
     await asyncio.sleep(0.2)
-    await seedVpn.handle(VPN_PACKET_FLAG + payload, remoteNode.addr)
 
-    assert seedTun.writes.count(payload) >= 1
+    assert seedTun.writes == [payload]
 
     await joiningVpn.end()
     await seedVpn.end()
