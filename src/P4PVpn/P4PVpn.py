@@ -82,7 +82,7 @@ class P4PVpn(NetHandler):
     @EventListener
     async def onSecureNetStartedToHello(self, e:SecureNetStartedToHelloOnRecver) -> None:
         if e.hashableEd25519PublicKey.publicKeyBytes not in self._networksNodePublicKeyBytes:
-            raise Exception("for cancelling.")
+            e.cancel()
 
     @EventListener
     def onNodeAddedToGossiper(self, e:NodeAddedToGossiperEvent) -> None:
