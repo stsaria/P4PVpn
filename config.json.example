@@ -10,13 +10,7 @@
   "heartbeatTimeoutSeconds": 5,
   "heartbeatAcceptFailureCount": 3,
   "logLevel": "INFO",
-  "bootstrapNodes": [
-    {
-      "ip": "replace-with-ip",
-      "port": 5000,
-      "publicKey": "replace-with-64-hexadecimal-characters"
-    }
-  ],
+  "bootstrapNodes": ["replace-with-ip": 5000],
   "vpnPeerNodes": [
     "replace-with-64-hexadecimal-characters"
   ]
