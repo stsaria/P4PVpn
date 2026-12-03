@@ -49,8 +49,8 @@ def _makeRealVpn(keySet=None, tunDevice=None):
 async def testNodeDiscoveryEventStartsSecureHelloForAllowedPeer():
     seedRunner, seedDht, seedGossiper, seedVpn, _ = _makeRealVpn()
     joiningRunner, joiningDht, joiningGossiper, joiningVpn, _ = _makeRealVpn({seedRunner.ed25519Signer.publicKey})
-    seedVpn._networksNodePublicKeys.add(joiningRunner.ed25519Signer.publicKey)
-    joiningVpn._networksNodePublicKeys.add(seedRunner.ed25519Signer.publicKey)
+    seedVpn._networksNodePublicKeyBytes.add(joiningRunner.ed25519Signer.publicKey.publicKeyBytes)
+    joiningVpn._networksNodePublicKeyBytes.add(seedRunner.ed25519Signer.publicKey.publicKeyBytes)
 
     await seedVpn.begin()
     await joiningVpn.begin()
@@ -76,7 +76,7 @@ async def testNodeDiscoveryEventStartsSecureHelloForAllowedPeer():
 async def testNodeDiscoveryEventCancelsDhtFindForAllowedPeer():
     runner, dht, nodeGossiper, vpn, _ = _makeRealVpn()
     publicKey = runner.ed25519Signer.publicKey
-    vpn.networksNodePublicKeys.add(publicKey)
+    vpn.networksNodePublicKeyBytes.add(publicKey.publicKeyBytes)
     node = NodeIdentify(
         ip="127.0.0.1",
         port=4000,
@@ -93,7 +93,7 @@ async def testNodeDiscoveryEventCancelsDhtFindForAllowedPeer():
     dhtTask = asyncio.create_task(
         vpn._findNodeDHTAndPutConnectQueue(publicKey, 1.0)
     )
-    vpn._dhtFindNodeTasks[publicKey] = dhtTask
+    vpn._dhtFindNodeTasks[publicKey.publicKeyBytes] = dhtTask
     await findNodeStarted.wait()
 
     vpn.onNodeAddedToGossiper(NodeAddedToGossiperEvent(node))
@@ -110,7 +110,7 @@ async def testNodeDiscoveryEventCancelsDhtFindForAllowedPeer():
 async def testCompletedDhtFindTaskIsRemoved():
     runner, dht, nodeGossiper, vpn, _ = _makeRealVpn()
     publicKey = runner.ed25519Signer.publicKey
-    vpn.networksNodePublicKeys.add(publicKey)
+    vpn.networksNodePublicKeyBytes.add(publicKey.publicKeyBytes)
     node = NodeIdentify(
         ip="127.0.0.1",
         port=4000,
@@ -126,7 +126,7 @@ async def testCompletedDhtFindTaskIsRemoved():
     await asyncio.sleep(0)
     await asyncio.sleep(0)
 
-    assert publicKey not in vpn._dhtFindNodeTasks
+    assert publicKey.publicKeyBytes not in vpn._dhtFindNodeTasks
     vpn._connectToNode.assert_awaited_once_with(node)
 
     await vpn.end()
@@ -142,8 +142,8 @@ async def testSecurePacketFromTunIsRoutedOverRealSecureNet():
     seedVpn._heartbeatTimeoutSeconds = 1.0
     joiningVpn._heartbeatIntervalSeconds = 1.0
     joiningVpn._heartbeatTimeoutSeconds = 1.0
-    seedVpn._networksNodePublicKeys.add(joiningRunner.ed25519Signer.publicKey)
-    joiningVpn._networksNodePublicKeys.add(seedRunner.ed25519Signer.publicKey)
+    seedVpn._networksNodePublicKeyBytes.add(joiningRunner.ed25519Signer.publicKey.publicKeyBytes)
+    joiningVpn._networksNodePublicKeyBytes.add(seedRunner.ed25519Signer.publicKey.publicKeyBytes)
 
     await seedVpn.begin()
     await joiningVpn.begin()
@@ -173,8 +173,8 @@ async def testSecurePacketFromTunIsRoutedOverRealSecureNet():
 async def testHeartbeatFailureRemovesMappingAndDisconnects():
     seedRunner, seedDht, seedGossiper, seedVpn, _ = _makeRealVpn()
     joiningRunner, joiningDht, joiningGossiper, joiningVpn, _ = _makeRealVpn({seedRunner.ed25519Signer.publicKey})
-    seedVpn._networksNodePublicKeys.add(joiningRunner.ed25519Signer.publicKey)
-    joiningVpn._networksNodePublicKeys.add(seedRunner.ed25519Signer.publicKey)
+    seedVpn._networksNodePublicKeyBytes.add(joiningRunner.ed25519Signer.publicKey.publicKeyBytes)
+    joiningVpn._networksNodePublicKeyBytes.add(seedRunner.ed25519Signer.publicKey.publicKeyBytes)
 
     await seedVpn.begin()
     await joiningVpn.begin()

@@ -249,10 +249,9 @@ async def amain(
     stateNodes = _loadNodes(args.nodeStateFile)
     bootstrapNodes = set(configBootstrapNodes) | set(args.bootstrapNode)
 
-    logging.basicConfig(
-        level=getattr(logging, args.logLevel),
-        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-    )
+    handler = logging.StreamHandler()
+    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
+
     logging.getLogger("P4PVpn").info(
         "Ed25519 public key: %s",
         args.privateKey.publicKey.publicKeyBytes.hex(),
@@ -263,10 +262,22 @@ async def amain(
     )
     runner = P4PRunner(
         ed25519Signer=args.privateKey,
+        loggerHandlers=[handler],
         netV4ListeningAddr=(args.listenHostV4, args.listenPort),
         netV6ListeningAddr=(args.listenHostV6, args.listenPort),
-        magic=args.magicStr.encode()
+        magic=args.magicStr.encode("UTF-8")
     )
+    p4pVpnLogger = runner.getLogger("P4PVpn", level=getattr(logging, args.logLevel))
+
+    p4pVpnLogger.info(
+        "Ed25519 public key: %s",
+        args.privateKey.publicKey.publicKeyBytes.hex(),
+    )
+    p4pVpnLogger.info(
+        "Virtual IP: %s",
+        AddrConverter.ed25519PublicKeyToIp(args.privateKey.publicKey),
+    )
+
     dht = DHT(
         runner,
         bootstrapNodes
@@ -286,6 +297,7 @@ async def amain(
         networksNodePublicKeys=args.peerPublicKey,
         tunDevice=tunDevice,
         tunName=args.tunName,
+        logger=p4pVpnLogger
     )
     if onVpnCreated is not None:
         onVpnCreated(vpn)
