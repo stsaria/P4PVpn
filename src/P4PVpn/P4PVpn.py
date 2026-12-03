@@ -196,20 +196,19 @@ class P4PVpn(NetHandler):
             node.hashableEd25519PublicKey.publicKeyBytes.hex(),
         )
         self._runner.secureNet.bye(node)
-        self._nodeGossiper.deleteNode(node)
 
     def _onTunPacket(self, destIp:str, packet:bytes) -> None:
         node = self._virtualIpToNode.get(destIp)
 
-        self._logger.debug(
-            "VPN TX: dest=%s, node=%s, size=%d",
-            destIp,
-            node,
-            len(packet),
-        )
+        # print(
+        #     "VPN TX: dest=%s, node=%s, size=%d",
+        #     destIp,
+        #     node,
+        #     len(packet),
+        # )
 
         if node is None:
-            self._logger.debug("No VPN peer for destination %s", destIp)
+            print("No VPN peer for destination %s", destIp)
             return
             
         maxPayloadSize = (
@@ -217,7 +216,7 @@ class P4PVpn(NetHandler):
             -len(self._runner.magic)
         )
         if len(VPN_PACKET_FLAG) + len(packet) <= maxPayloadSize:
-            self._runner.secureNet.sendToSecure(VPN_PACKET_FLAG + packet, node)
+            print(self._runner.secureNet.sendToSecure(VPN_PACKET_FLAG + packet, node))
             return
 
         blockSize = maxPayloadSize - len(VPN_PACKET_FLAG) - VPN_FRAGMENT_HEADER_SIZE
@@ -236,36 +235,39 @@ class P4PVpn(NetHandler):
                 +fragmentId
                 +struct.pack(">HH", fragmentIndex, fragmentCount)
             )
-            self._runner.secureNet.sendToSecure(
+            print(self._runner.secureNet.sendToSecure(
                 VPN_PACKET_FLAG + fragmentHeader + block,
                 node
-            )
+            ))
 
-    async def handle(self, data:bytes, _addr:tuple[str, int]) -> None:
-        if data.startswith(VPN_PACKET_FLAG):
-            data = data[len(VPN_PACKET_FLAG):]
-        if data.startswith(VPN_FRAGMENT_FLAG):
-            if len(data) < VPN_FRAGMENT_HEADER_SIZE:
-                return
-            fragmentId = data[1:9]
-            fragmentIndex, fragmentCount = struct.unpack(">HH", data[9:13])
-            if fragmentCount == 0 or fragmentIndex >= fragmentCount:
-                return
-            fragmentKey = (_addr, fragmentId)
-            receivedCount, fragments = self._receivedFragments.get(
-                fragmentKey,
-                (fragmentCount, {}),
-            )
-            if receivedCount != fragmentCount:
+    async def handle(self, data:bytes, addr:tuple[str, int]) -> None:
+        try:
+            if data.startswith(VPN_PACKET_FLAG):
+                data = data[len(VPN_PACKET_FLAG):]
+            if data.startswith(VPN_FRAGMENT_FLAG):
+                if len(data) < VPN_FRAGMENT_HEADER_SIZE:
+                    return
+                fragmentId = data[1:9]
+                fragmentIndex, fragmentCount = struct.unpack(">HH", data[9:13])
+                if fragmentCount == 0 or fragmentIndex >= fragmentCount:
+                    return
+                fragmentKey = (addr, fragmentId)
+                receivedCount, fragments = self._receivedFragments.get(
+                    fragmentKey,
+                    (fragmentCount, {}),
+                )
+                if receivedCount != fragmentCount:
+                    self._receivedFragments.pop(fragmentKey, None)
+                    return
+                fragments[fragmentIndex] = data[VPN_FRAGMENT_HEADER_SIZE:]
+                if len(fragments) < fragmentCount:
+                    self._receivedFragments[fragmentKey] = (fragmentCount, fragments)
+                    return
+                data = b"".join(fragments[index] for index in range(fragmentCount))
                 self._receivedFragments.pop(fragmentKey, None)
-                return
-            fragments[fragmentIndex] = data[VPN_FRAGMENT_HEADER_SIZE:]
-            if len(fragments) < fragmentCount:
-                self._receivedFragments[fragmentKey] = (fragmentCount, fragments)
-                return
-            data = b"".join(fragments[index] for index in range(fragmentCount))
-            self._receivedFragments.pop(fragmentKey, None)
-        self._tunDevice.write(data)
+            self._tunDevice.write(data)
+        except Exception as e:
+            print("Error handling VPN packet from %s:%s: %s" % (addr[0], addr[1], e))
 
     async def _findNodeDHTAndPutConnectQueue(self, publicKey:HashableEd25519PublicKey, retryIntervalSeconds:float) -> None:
         node = await self._dht.findNodeDirectly(publicKey, retryIntervalSeconds)
