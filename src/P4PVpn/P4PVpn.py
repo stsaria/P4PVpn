@@ -1,5 +1,6 @@
 import asyncio
 from asyncio import Task
+import random
 from logging import Logger
 import struct
 import uuid
@@ -16,7 +17,7 @@ from P4PCore.core.event.SecureNetFinishedToHelloOnRecverEvent import SecureNetFi
 from P4PCore.plugin.append.nodeGossiper.event.NodeAddedToGossiperEvent import NodeAddedToGossiperEvent
 from P4PCore.core.protocol.Protocol import MAX_DATA_SIZE_ON_ENCRYPTED_AES_EXCLUDING_MAGIC
 
-from P4PVpn.kernel.LinuxTunDevice import LinuxTunDevice, DEFAULT_READ_BUFFER_SIZE
+from P4PVpn.kernel.LinuxTunDevice import LinuxTunDevice
 from P4PVpn.util import AddrConverter
 
 VPN_PACKET_FLAG = uuid.UUID("c0f6b6cf-04d6-4f4a-9c95-4f770f7a8d1d").bytes
@@ -33,6 +34,7 @@ class P4PVpn(NetHandler):
         heartbeatTimeoutSeconds:float=5.0,
         heartbeatAcceptFailureCount:int=3,
         dhtFindNodeRetryIntervalSeconds:float=1.0,
+        connectRetryIntervalSeconds:float=10.0,
         networksNodePublicKeys:set[HashableEd25519PublicKey] | None=None,
         tunDevice:LinuxTunDevice | None=None,
         tunName:str="tun0",
@@ -46,6 +48,8 @@ class P4PVpn(NetHandler):
             raise ValueError("heartbeatAcceptFailureCount > 0")
         if dhtFindNodeRetryIntervalSeconds < 0:
             raise ValueError("dhtFindNodeRetryIntervalSeconds >= 0")
+        if connectRetryIntervalSeconds <= 0:
+            raise ValueError("connectRetryIntervalSeconds > 0")
 
         self._runner:P4PRunner = runner
         self._dht = dht
@@ -55,6 +59,7 @@ class P4PVpn(NetHandler):
         self._heartbeatTimeoutSeconds:float = heartbeatTimeoutSeconds
         self._heartbeatAcceptFailureCount:int = heartbeatAcceptFailureCount
         self._dhtFindNodeRetryIntervalSeconds:float = dhtFindNodeRetryIntervalSeconds
+        self._connectRetryIntervalSeconds:float = connectRetryIntervalSeconds
         self._heartbeatTasks:dict[tuple[str, int], Task[None]] = {}
         self._secureConnectionTasks:dict[tuple[str, int], Task[None]] = {}
         self._dhtFindNodeTasks:dict[bytes, Task[None]] = {}
@@ -68,7 +73,6 @@ class P4PVpn(NetHandler):
         self._tunDevice:LinuxTunDevice = tunDevice or LinuxTunDevice(
             AddrConverter.ed25519PublicKeyToIp(self._runner.ed25519Signer.publicKey),
             self._onTunPacket,
-            readBufferSize=DEFAULT_READ_BUFFER_SIZE,
             ifname=tunName
         )
         self._runner.eventsManager.registerListener(self)
@@ -152,37 +156,40 @@ class P4PVpn(NetHandler):
         )
 
     async def _connectToNode(self, node:NodeIdentify) -> None:
-        result = await self._runner.secureNet.hello(node)
-        if result in (
-            self._runner.secureNet.HelloResult.SUCCESS,
-            self._runner.secureNet.HelloResult.ALREADY_CONNECTED,
-        ):
-            self._logger.info(
-                "Secure connection established with %s:%s (%s).",
-                node.ip,
-                node.port,
-                node.hashableEd25519PublicKey.publicKeyBytes.hex(),
-            )
-            self._virtualIpToNode[
-                AddrConverter.ed25519PublicKeyToIp(node.hashableEd25519PublicKey)
-
-                
-            ] = node
-            if node.addr not in self._heartbeatTasks:
-                task = asyncio.create_task(self._heartbeat(node))
-                self._heartbeatTasks[node.addr] = task
-                task.add_done_callback(
-                    lambda completedTask, addr=node.addr: self._heartbeatTasks.pop(addr, None)
-                    if self._heartbeatTasks.get(addr) is completedTask
-                    else None
+        while True:
+            result = await self._runner.secureNet.hello(node)
+            if result in (
+                self._runner.secureNet.HelloResult.SUCCESS,
+                self._runner.secureNet.HelloResult.ALREADY_CONNECTED,
+            ):
+                self._logger.info(
+                    "Secure connection established with %s:%s (%s).",
+                    node.ip,
+                    node.port,
+                    node.hashableEd25519PublicKey.publicKeyBytes.hex(),
                 )
-        else:
+                self._virtualIpToNode[
+                    AddrConverter.ed25519PublicKeyToIp(node.hashableEd25519PublicKey)
+                ] = node
+                if node.addr not in self._heartbeatTasks:
+                    task = asyncio.create_task(self._heartbeat(node))
+                    self._heartbeatTasks[node.addr] = task
+                    task.add_done_callback(
+                        lambda completedTask, addr=node.addr: self._heartbeatTasks.pop(addr, None)
+                        if self._heartbeatTasks.get(addr) is completedTask
+                        else None
+                    )
+                return
             self._logger.warning(
-                "Secure connection failed for %s:%s (%s): %s.",
+                "Secure connection failed for %s:%s (%s): %s. Retrying.",
                 node.ip,
                 node.port,
                 node.hashableEd25519PublicKey.publicKeyBytes.hex(),
                 result.name,
+            )
+            await asyncio.sleep(
+                self._connectRetryIntervalSeconds
+                + random.uniform(0, self._connectRetryIntervalSeconds)
             )
 
     async def _heartbeat(self, node:NodeIdentify) -> None:
@@ -206,6 +213,17 @@ class P4PVpn(NetHandler):
             node.hashableEd25519PublicKey.publicKeyBytes.hex(),
         )
         self._runner.secureNet.bye(node)
+        if (
+            node.hashableEd25519PublicKey.publicKeyBytes in self._networksNodePublicKeyBytes
+            and node.addr not in self._secureConnectionTasks
+        ):
+            task = asyncio.create_task(self._connectToNode(node))
+            self._secureConnectionTasks[node.addr] = task
+            task.add_done_callback(
+                lambda completedTask, addr=node.addr: self._secureConnectionTasks.pop(addr, None)
+                if self._secureConnectionTasks.get(addr) is completedTask
+                else None
+            )
 
     def _onTunPacket(self, destIp:str, packet:bytes) -> None:
         node = self._virtualIpToNode.get(destIp)

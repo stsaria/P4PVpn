@@ -75,6 +75,7 @@ jobs:
             --remove-output \
             --include-package=P4PVpn \
             --include-distribution-metadata=P4PVpn \
+            --target-arch=x86-64 \
             src/launcher.py
       
       - name: Create GitHub Release and Upload Artifacts

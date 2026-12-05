@@ -5,6 +5,7 @@
   "listenHostV6": "::",
   "listenPort": 5000,
   "nodeStateFile": "p4pvpn-nodes.json",
+  "workers": 0,
   "nodeStateIntervalSeconds": 10,
   "heartbeatIntervalSeconds": 5,
   "heartbeatTimeoutSeconds": 5,

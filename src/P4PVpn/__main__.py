@@ -5,6 +5,8 @@ import logging
 import os
 import secrets
 import signal
+import socket
+import traceback
 from pathlib import Path
 from collections.abc import Callable
 
@@ -17,7 +19,11 @@ from P4PCore.plugin.append.nodeGossiper.NodeGossiper import NodeGossiper
 from P4PCore.plugin.append.nodeGossiper.util.NodeIdentifyConverter import bytesToNodeIdentify, nodeIdentifyToBytes
 
 from P4PVpn.P4PVpn import P4PVpn
+from P4PVpn.kernel.LinuxRouteManager import LinuxRouteManager
 from P4PVpn.util import AddrConverter
+from P4PVpn.util.Ipc import IpcChannel, MSG_DATA_OUT
+from P4PVpn.util.MultiProc import routeSyncLoop
+from P4PVpn.util.SessionSync import NullTunDevice, SessionDistributor, dataWorkerIpcLoop
 
 
 def _parseAddr(value:str) -> tuple[str, int]:
@@ -121,8 +127,10 @@ def _ensureConfigFile(path:Path) -> None:
             {
                 "privateKeyFile": "p4pvpn-private-key",
                 "tunName": "tun0",
+                "workers": 0,
                 "nodeStateFile": "p4pvpn-nodes.json",
                 "nodeStateIntervalSeconds": 10,
+                "sessionSyncIntervalSeconds": 0.2,
                 "heartbeatIntervalSeconds": 5,
                 "heartbeatTimeoutSeconds": 2,
                 "heartbeatAcceptFailureCount": 3,
@@ -174,6 +182,10 @@ def createArgumentParser() -> argparse.ArgumentParser:
     parser.add_argument("--nodeStateFile", type=Path, default=Path("p4pvpn-nodes.json"))
     parser.add_argument("--privateKeyFile", type=Path, default=Path("p4pvpn-private-key"))
     parser.add_argument("--tunName", default="tun0")
+    parser.add_argument("--workers", type=int, default=0)
+    parser.add_argument("--workerIndex", type=int, default=-1, help=argparse.SUPPRESS)
+    parser.add_argument("--routeSyncIntervalSeconds", type=float, default=0.5)
+    parser.add_argument("--sessionSyncIntervalSeconds", type=float, default=0.2)
     parser.add_argument("--nodeStateIntervalSeconds", type=float, default=10.0)
     parser.add_argument("--bootstrapNode", action="append", type=_parseAddr, default=[])
     parser.add_argument("--peerPublicKey", action="append", type=_parsePublicKey, default=[])
@@ -197,6 +209,9 @@ def _applyConfig(args:argparse.Namespace) -> argparse.Namespace:
         "nodeStateFile",
         "privateKeyFile",
         "tunName",
+        "workers",
+        "routeSyncIntervalSeconds",
+        "sessionSyncIntervalSeconds",
         "nodeStateIntervalSeconds",
         "privateKey",
         "listenHostV4",
@@ -233,6 +248,156 @@ async def _saveNodesLoop(nodeGossiper:NodeGossiper, path:Path, intervalSeconds:f
         _saveNodes(path, nodeGossiper.nodeIdentifies)
 
 
+def _resolveWorkerCount(workers:int) -> int:
+    if workers < 0:
+        raise ValueError("workers >= 0")
+    elif workers > 0:
+        return workers
+    try:
+        return len(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        return os.cpu_count() or 1
+
+
+def _commMain(args:argparse.Namespace, channels:list[IpcChannel]) -> None:
+    if args.sessionSyncIntervalSeconds <= 0:
+        raise ValueError("sessionSyncIntervalSeconds > 0")
+
+    def onVpnCreated(vpn:P4PVpn) -> None:
+        vpn._runner.getLogger("P4PVpn").info(
+            "Multi-process mode: %d workers (1 communication + %d data).",
+            len(channels) + 1,
+            len(channels),
+        )
+        distributor = SessionDistributor(vpn, channels)
+        vpn._runner.net.packetInterceptor = distributor.intercept
+        asyncio.create_task(distributor.syncLoop(args.sessionSyncIntervalSeconds))
+        for channel in channels:
+            asyncio.create_task(distributor.dataOutLoop(channel))
+
+    asyncio.run(amain(args, tunDevice=NullTunDevice(), onVpnCreated=onVpnCreated))
+
+
+def _dataWorkerMain(args:argparse.Namespace, channel:IpcChannel, workerIndex:int) -> None:
+    if args.routeSyncIntervalSeconds <= 0:
+        raise ValueError("routeSyncIntervalSeconds > 0")
+    args.workerIndex = workerIndex
+    baseTunName = args.tunName.rstrip("0123456789") or "tun"
+    tunName = f"{baseTunName}{workerIndex}"
+    asyncio.run(_dataWorkerRun(args, channel, tunName))
+
+
+async def _dataWorkerRun(args:argparse.Namespace, channel:IpcChannel, tunName:str) -> None:
+    if args.privateKey is None:
+        args.privateKey = _loadOrGeneratePrivateKey(args.privateKeyFile)
+    handler = logging.StreamHandler()
+    handler.setFormatter(logging.Formatter(
+        f"%(asctime)s %(levelname)s %(name)s [worker{args.workerIndex}]: %(message)s"
+    ))
+    runner = P4PRunner(
+        ed25519Signer=args.privateKey,
+        loggerHandlers=[handler],
+        netV4ListeningAddr=None,
+        netV6ListeningAddr=None,
+        magic=args.magicStr.encode("UTF-8")
+    )
+    logger = runner.getLogger("P4PVpn", level=getattr(logging, args.logLevel))
+    dht = DHT(runner, set())
+    nodeGossiper = NodeGossiper(runner, bootstrapNodes=set())
+    vpn = P4PVpn(
+        runner,
+        dht,
+        nodeGossiper,
+        networksNodePublicKeys=set(args.peerPublicKey),
+        tunName=tunName,
+        logger=logger
+    )
+
+    def ipcSendTo(data:bytes, addr:tuple[str, int]) -> bool:
+        return channel.sendData(MSG_DATA_OUT, addr, data)
+
+    runner.net.sendTo = ipcSendTo
+    await runner.begin()
+    vpn._tunDevice.begin()
+    routeTask = asyncio.create_task(
+        routeSyncLoop(vpn, LinuxRouteManager(tunName), args.routeSyncIntervalSeconds)
+    )
+    try:
+        await dataWorkerIpcLoop(vpn, channel)
+    finally:
+        routeTask.cancel()
+        await asyncio.gather(routeTask, return_exceptions=True)
+        vpn._tunDevice.end()
+        await runner.end()
+
+
+def _parentMain(args:argparse.Namespace) -> None:
+    if args.privateKey is None:
+        _loadOrGeneratePrivateKey(args.privateKeyFile)
+
+    channelPairs = [
+        socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
+        for _ in range(args.workers - 1)
+    ]
+
+    childPids:list[int] = []
+    try:
+        pid = os.fork()
+        if pid == 0:
+            try:
+                channels = []
+                for commSock, dataSock in channelPairs:
+                    dataSock.close()
+                    channels.append(IpcChannel(commSock))
+                args.workerIndex = 0
+                _commMain(args, channels)
+            except BaseException:
+                traceback.print_exc()
+                os._exit(1)
+            os._exit(0)
+        childPids.append(pid)
+        for index, (commSock, dataSock) in enumerate(channelPairs, start=1):
+            pid = os.fork()
+            if pid == 0:
+                try:
+                    for otherCommSock, otherDataSock in channelPairs:
+                        otherCommSock.close()
+                        if otherDataSock is not dataSock:
+                            otherDataSock.close()
+                    args.workerIndex = index
+                    _dataWorkerMain(args, IpcChannel(dataSock), index)
+                except BaseException:
+                    traceback.print_exc()
+                    os._exit(1)
+                os._exit(0)
+            childPids.append(pid)
+        for commSock, dataSock in channelPairs:
+            commSock.close()
+            dataSock.close()
+        while childPids:
+            pid, status = os.wait()
+            if pid not in childPids:
+                continue
+            childPids.remove(pid)
+            if status != 0 and childPids:
+                raise RuntimeError(f"Worker exited with status {status}.")
+    except KeyboardInterrupt:
+        pass
+    finally:
+        for pid in childPids:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+        while childPids:
+            try:
+                pid, _ = os.wait()
+                if pid in childPids:
+                    childPids.remove(pid)
+            except ChildProcessError:
+                break
+
+
 async def amain(
     args:argparse.Namespace,
     tunDevice=None,
@@ -250,16 +415,11 @@ async def amain(
     bootstrapNodes = set(configBootstrapNodes) | set(args.bootstrapNode)
 
     handler = logging.StreamHandler()
-    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
+    logFormat = "%(asctime)s %(levelname)s %(name)s: %(message)s"
+    if getattr(args, "workerIndex", -1) >= 0:
+        logFormat = f"%(asctime)s %(levelname)s %(name)s [worker{args.workerIndex}]: %(message)s"
+    handler.setFormatter(logging.Formatter(logFormat))
 
-    logging.getLogger("P4PVpn").info(
-        "Ed25519 public key: %s",
-        args.privateKey.publicKey.publicKeyBytes.hex(),
-    )
-    logging.getLogger("P4PVpn").info(
-        "Virtual IP: %s",
-        AddrConverter.ed25519PublicKeyToIp(args.privateKey.publicKey),
-    )
     runner = P4PRunner(
         ed25519Signer=args.privateKey,
         loggerHandlers=[handler],
@@ -327,7 +487,13 @@ async def amain(
 
 def main() -> None:
     args = createArgumentParser().parse_args()
-    asyncio.run(amain(args))
+    _ensureConfigFile(args.configFile)
+    appliedArgs = _applyConfig(args)
+    appliedArgs.workers = _resolveWorkerCount(appliedArgs.workers)
+    if appliedArgs.workers <= 1:
+        asyncio.run(amain(args))
+        return
+    _parentMain(appliedArgs)
 
 if __name__ == "__main__":
     main()
