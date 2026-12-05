@@ -20,6 +20,7 @@ RTA_OIF = 4
 
 class LinuxRouteManager:
     def __init__(self, ifname:str):
+        self._ifname:str = ifname
         self._ifindex:int = socket.if_nametoindex(ifname)
         self._seq:int = 0
 
@@ -27,9 +28,10 @@ class LinuxRouteManager:
         self._seq += 1
         ipBytes = socket.inet_pton(socket.AF_INET6, ip)
         rtmsg = struct.pack(
-            "B B B B I B B B B",
-            AF_INET6, 128, 0, 0, 0,
+            "B B B B B B B B I",
+            AF_INET6, 128, 0, 0,
             RT_TABLE_MAIN, RT_PROTO_STATIC, RT_SCOPE_UNIVERSE, RTN_UNICAST,
+            0,
         )
         rtaDst = struct.pack("H H", 4 + len(ipBytes), RTA_DST) + ipBytes
         rtaOif = struct.pack("H H I", 8, RTA_OIF, self._ifindex)

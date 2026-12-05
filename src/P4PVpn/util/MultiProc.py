@@ -11,6 +11,7 @@ if TYPE_CHECKING:
 
 async def routeSyncLoop(vpn:"P4PVpn", routeManager:LinuxRouteManager, intervalSeconds:float) -> None:
     known:set[str] = set()
+    warned:set[str] = set()
     try:
         while True:
             await asyncio.sleep(intervalSeconds)
@@ -18,14 +19,23 @@ async def routeSyncLoop(vpn:"P4PVpn", routeManager:LinuxRouteManager, intervalSe
             for ip in current - known:
                 try:
                     routeManager.add(ip)
-                except OSError:
-                    pass
+                    known.add(ip)
+                    warned.discard(ip)
+                except OSError as e:
+                    if ip not in warned:
+                        warned.add(ip)
+                        vpn._logger.warning(
+                            "Failed to add route for %s via %s: %s",
+                            ip,
+                            routeManager._ifname,
+                            e,
+                        )
             for ip in known - current:
                 try:
                     routeManager.remove(ip)
                 except OSError:
                     pass
-            known = current
+                known.discard(ip)
     finally:
         for ip in known:
             try:
