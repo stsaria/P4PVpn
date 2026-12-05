@@ -27,9 +27,10 @@ def _unpackAddr(data:bytes, offset:int) -> tuple[tuple[str, int], int]:
 
 
 class IpcChannel:
-    def __init__(self, sock:socket.socket):
+    def __init__(self, sock:socket.socket, spinLoops:int = 0):
         self._sock = sock
         self._sock.setblocking(False)
+        self._spinLoops = spinLoops
         self.sendDropCount = 0
         for option in (socket.SO_RCVBUF, socket.SO_SNDBUF):
             try:
@@ -76,8 +77,8 @@ class IpcChannel:
             raise ConnectionError("IPC channel closed.")
         return self._parse(data)
 
-    async def recvBatch(self) -> list[tuple[int, tuple[str, int] | None, bytes | dict | None]]:
-        messages = [await self.recv()]
+    def _drain(self) -> list[tuple[int, tuple[str, int] | None, bytes | dict | None]]:
+        messages = []
         while True:
             try:
                 data = self._sock.recv(_RECV_BUFFER_SIZE)
@@ -86,4 +87,15 @@ class IpcChannel:
             if not data:
                 raise ConnectionError("IPC channel closed.")
             messages.append(self._parse(data))
+        return messages
+
+    async def recvBatch(self) -> list[tuple[int, tuple[str, int] | None, bytes | dict | None]]:
+        messages = [await self.recv()]
+        messages.extend(self._drain())
+        for _ in range(self._spinLoops):
+            await asyncio.sleep(0)
+            drained = self._drain()
+            if not drained:
+                break
+            messages.extend(drained)
         return messages

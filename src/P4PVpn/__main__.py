@@ -131,6 +131,7 @@ def _ensureConfigFile(path:Path) -> None:
                 "nodeStateFile": "p4pvpn-nodes.json",
                 "nodeStateIntervalSeconds": 10,
                 "sessionSyncIntervalSeconds": 0.2,
+                "ipcSpinLoops": 0,
                 "heartbeatIntervalSeconds": 5,
                 "heartbeatTimeoutSeconds": 2,
                 "heartbeatAcceptFailureCount": 3,
@@ -186,6 +187,7 @@ def createArgumentParser() -> argparse.ArgumentParser:
     parser.add_argument("--workerIndex", type=int, default=-1, help=argparse.SUPPRESS)
     parser.add_argument("--routeSyncIntervalSeconds", type=float, default=0.5)
     parser.add_argument("--sessionSyncIntervalSeconds", type=float, default=0.2)
+    parser.add_argument("--ipcSpinLoops", type=int, default=0)
     parser.add_argument("--nodeStateIntervalSeconds", type=float, default=10.0)
     parser.add_argument("--bootstrapNode", action="append", type=_parseAddr, default=[])
     parser.add_argument("--peerPublicKey", action="append", type=_parsePublicKey, default=[])
@@ -212,6 +214,7 @@ def _applyConfig(args:argparse.Namespace) -> argparse.Namespace:
         "workers",
         "routeSyncIntervalSeconds",
         "sessionSyncIntervalSeconds",
+        "ipcSpinLoops",
         "nodeStateIntervalSeconds",
         "privateKey",
         "listenHostV4",
@@ -335,6 +338,7 @@ def _parentMain(args:argparse.Namespace) -> None:
     if args.privateKey is None:
         _loadOrGeneratePrivateKey(args.privateKeyFile)
 
+    spinLoops = getattr(args, "ipcSpinLoops", 0)
     channelPairs = [
         socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
         for _ in range(args.workers - 1)
@@ -348,7 +352,7 @@ def _parentMain(args:argparse.Namespace) -> None:
                 channels = []
                 for commSock, dataSock in channelPairs:
                     dataSock.close()
-                    channels.append(IpcChannel(commSock))
+                    channels.append(IpcChannel(commSock, spinLoops=spinLoops))
                 args.workerIndex = 0
                 _commMain(args, channels)
             except BaseException:
@@ -365,7 +369,7 @@ def _parentMain(args:argparse.Namespace) -> None:
                         if otherDataSock is not dataSock:
                             otherDataSock.close()
                     args.workerIndex = index
-                    _dataWorkerMain(args, IpcChannel(dataSock), index)
+                    _dataWorkerMain(args, IpcChannel(dataSock, spinLoops=spinLoops), index)
                 except BaseException:
                     traceback.print_exc()
                     os._exit(1)
