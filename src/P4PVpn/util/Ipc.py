@@ -8,6 +8,7 @@ MSG_SESSION_ADD = 3
 MSG_SESSION_REMOVE = 4
 
 _RECV_BUFFER_SIZE = 262144
+_SOCKET_BUFFER_SIZE = 4194304
 
 
 def _packAddr(addr:tuple[str, int]) -> bytes:
@@ -29,6 +30,12 @@ class IpcChannel:
     def __init__(self, sock:socket.socket):
         self._sock = sock
         self._sock.setblocking(False)
+        self.sendDropCount = 0
+        for option in (socket.SO_RCVBUF, socket.SO_SNDBUF):
+            try:
+                self._sock.setsockopt(socket.SOL_SOCKET, option, _SOCKET_BUFFER_SIZE)
+            except OSError:
+                pass
 
     @property
     def socket(self) -> socket.socket:
@@ -45,6 +52,7 @@ class IpcChannel:
             self._sock.send(bytes((msgType,)) + _packAddr(addr) + packet)
             return True
         except (BlockingIOError, OSError):
+            self.sendDropCount += 1
             return False
 
     def sendControl(self, msgType:int, payload:dict) -> bool:
@@ -52,14 +60,30 @@ class IpcChannel:
             self._sock.send(bytes((msgType,)) + pickle.dumps(payload))
             return True
         except (BlockingIOError, OSError):
+            self.sendDropCount += 1
             return False
 
-    async def recv(self) -> tuple[int, tuple[str, int] | None, bytes | dict | None]:
-        data = await asyncio.get_running_loop().sock_recv(self._sock, _RECV_BUFFER_SIZE)
-        if not data:
-            raise ConnectionError("IPC channel closed.")
+    def _parse(self, data:bytes) -> tuple[int, tuple[str, int] | None, bytes | dict | None]:
         msgType = data[0]
         if msgType in (MSG_DATA_IN, MSG_DATA_OUT):
             addr, offset = _unpackAddr(data, 1)
             return msgType, addr, data[offset:]
         return msgType, None, pickle.loads(data[1:])
+
+    async def recv(self) -> tuple[int, tuple[str, int] | None, bytes | dict | None]:
+        data = await asyncio.get_running_loop().sock_recv(self._sock, _RECV_BUFFER_SIZE)
+        if not data:
+            raise ConnectionError("IPC channel closed.")
+        return self._parse(data)
+
+    async def recvBatch(self) -> list[tuple[int, tuple[str, int] | None, bytes | dict | None]]:
+        messages = [await self.recv()]
+        while True:
+            try:
+                data = self._sock.recv(_RECV_BUFFER_SIZE)
+            except (BlockingIOError, OSError):
+                break
+            if not data:
+                raise ConnectionError("IPC channel closed.")
+            messages.append(self._parse(data))
+        return messages

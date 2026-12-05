@@ -54,6 +54,7 @@ class SessionDistributor:
         self._channels = channels
         self._assignments:dict[tuple[str, int], int] = {}
         self._exported:dict[tuple[str, int], tuple[object, str | None]] = {}
+        self._reportedDropCount = 0
 
     @property
     def _secureNet(self):
@@ -128,12 +129,18 @@ class SessionDistributor:
                             MSG_SESSION_REMOVE,
                             {"addr": addr}
                         )
+            dropCount = sum(channel.sendDropCount for channel in self._channels)
+            if dropCount > self._reportedDropCount:
+                self._reportedDropCount = dropCount
+                self._vpn._logger.warning(
+                    "Dropped IPC packets (comm to data): %d", dropCount
+                )
 
     async def dataOutLoop(self, channel:IpcChannel) -> None:
         while True:
-            msgType, addr, payload = await channel.recv()
-            if msgType == MSG_DATA_OUT:
-                self._vpn._runner.net.sendTo(payload, addr)
+            for msgType, addr, payload in await channel.recvBatch():
+                if msgType == MSG_DATA_OUT:
+                    self._vpn._runner.net.sendTo(payload, addr)
 
 
 def installSession(vpn, payload:dict) -> None:
@@ -164,11 +171,17 @@ def removeSession(vpn, payload:dict) -> None:
 
 
 async def dataWorkerIpcLoop(vpn, channel:IpcChannel) -> None:
+    reportedDropCount = 0
     while True:
-        msgType, addr, payload = await channel.recv()
-        if msgType == MSG_DATA_IN:
-            await vpn._runner.baseUserNet.handle(payload, addr)
-        elif msgType == MSG_SESSION_ADD:
-            installSession(vpn, payload)
-        elif msgType == MSG_SESSION_REMOVE:
-            removeSession(vpn, payload)
+        for msgType, addr, payload in await channel.recvBatch():
+            if msgType == MSG_DATA_IN:
+                await vpn._runner.baseUserNet.handle(payload, addr)
+            elif msgType == MSG_SESSION_ADD:
+                installSession(vpn, payload)
+            elif msgType == MSG_SESSION_REMOVE:
+                removeSession(vpn, payload)
+        if channel.sendDropCount > reportedDropCount:
+            reportedDropCount = channel.sendDropCount
+            vpn._logger.warning(
+                "Dropped IPC packets (data to comm): %d", reportedDropCount
+            )
