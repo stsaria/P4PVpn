@@ -12,6 +12,7 @@ from P4PVpn.__main__ import (
     _loadOrGeneratePrivateKey,
     _saveNodes,
     _ensureConfigFile,
+    _workerTunName,
     createArgumentParser,
 )
 
@@ -46,6 +47,17 @@ def testArgumentParserAcceptsTunName():
     args = createArgumentParser().parse_args(["--tunName", "p4p0"])
 
     assert args.tunName == "p4p0"
+
+
+def testWorkerTunNamesAreUniqueAndFitLinuxInterfaceLimit():
+    firstName = _workerTunName("tun0", parentPid=0x1234, workerIndex=1)
+    secondName = _workerTunName("tun0", parentPid=0x1234, workerIndex=2)
+    longName = _workerTunName("a-very-long-interface-name", parentPid=0x1234, workerIndex=3)
+
+    assert firstName != secondName
+    assert len(firstName) <= 15
+    assert len(secondName) <= 15
+    assert len(longName) <= 15
 
 
 def testConfigPeerNodesContainOnlyPublicKeys(tmp_path):

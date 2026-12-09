@@ -1,77 +1,70 @@
 # P4PVpn
 
-P4PVpn is an IPv6 overlay VPN based on P4PCore. It derives each node's virtual
-IPv6 address from its Ed25519 public key, discovers nodes with NodeGossiper,
-authenticates connections with SecureNet, and forwards IPv6 packets through a
-Linux TUN device. Only nodes listed in `vpnPeerNodes` or registered as
-bootstrap nodes are accepted.
+P4PVpn is an IPv6 overlay VPN built on P4PCore. It derives a virtual IPv6
+address from the node's Ed25519 public key and carries IPv6 packets through a
+Linux TUN interface. SecureNet provides encrypted peer connections.
 
-The complete configuration reference is
-[config.json.example](./config.json.example). Use that file as the template
-for all settings. The program creates the configuration, private-key, and
-node-state files automatically when they do not exist.
+## Requirements
 
-`bootstrapNodes` contains the address and public key of nodes used for initial
-discovery. `vpnPeerNodes` contains only the hexadecimal public keys of nodes
-allowed to join the VPN. Peer addresses are learned through NodeGossiper or
-the persisted node state.
+- Linux with `/dev/net/tun`
+- Python 3.13 or newer when running from source
+- Root privileges, or equivalent capabilities, to create the TUN interface
+  and configure routes
 
-The TUN interface name is configured with `tunName` in the JSON file or
-`--tunName` on the command line; it defaults to `tun0`.
-
-The [example/](./example/) directory contains a small Linux-only
-`LinuxTunDevice` smoke test. It assigns a public-key-derived IPv6 address to a
-TUN device and forwards packets for that address to `127.0.0.1`.
-
-For development and packet-flow testing, start the TUN simulation GUI with
-`--gui`:
+## Run from source
 
 ```bash
-python -m P4PVpn --gui
+python3 -m venv .venv
+. .venv/bin/activate
+pip install .
+sudo .venv/bin/python -m P4PVpn
 ```
 
-The GUI uses a simulated TUN device instead of `/dev/net/tun`. Enter a virtual
-IPv6 destination and UTF-8 data, then select `TUN から送信` to exercise the
-normal outbound routing path. Select `受信をシミュレート` to inject received
-data into the normal inbound path and display what would be delivered to TUN.
-The VPN still uses the configured NodeGossiper and SecureNet connections, so
-outbound delivery requires the destination peer to be connected.
+On first start, the program creates `p4pvpn-config.json` in the current
+directory if it does not exist. Edit it and restart the program to apply
+settings. `--configFile PATH` selects a different configuration file; a
+missing file at that path is also created.
 
-If `privateKey` is omitted, the program generates an Ed25519 private key on
-first start and saves it to `privateKeyFile`. The saved key is reused on later
-starts so the node's public key remains stable.
+The program generates an Ed25519 private key at `privateKeyFile` if one is not
+provided. Keep this file private and preserve it to retain the node's identity.
+Discovered nodes are saved to `nodeStateFile`.
 
-When `configFile` is not specified, `p4pvpn-config.json` is created
-automatically in the current directory. An explicitly specified but missing
-`configFile` is also created with the default settings.
+## Configuration
+
+The configuration file is JSON. Common settings include:
+
+- `listenHostV4`, `listenHostV6`, and `listenPort`: UDP bind addresses and
+  port. Configure the port and firewall so peers can reach this node.
+- `bootstrapNodes`: address/port pairs used for initial node discovery.
+- `vpnPeerNodes`: hexadecimal Ed25519 public keys permitted as VPN peers.
+  Bootstrap addresses alone do not authorize a peer.
+- `privateKeyFile` and `nodeStateFile`: paths for the private key and
+  persisted discovery state.
+- `tunName`: TUN interface name in single-worker mode. In multi-worker mode it
+  is used as the name prefix; each data worker gets a process-specific name.
+- `workers`: `0` selects the number of CPUs available to the process;
+  `1` runs a single process; values greater than `1` are the total process
+  count, including one communication process.
+
+In multi-worker mode, the communication process handles discovery and session
+setup, while data workers handle secure data packets. After session state is
+synchronized, a packet received by the wrong data worker is forwarded directly
+to its owner with one IPC hop. Before synchronization, it is routed through
+the communication process.
 
 ## Linux binary
 
-For every version tag, CI first runs the tests, builds the Python package, and
-then compiles a single-file Linux x86_64 executable with Nuitka. The executable
-is published directly as the `P4PVpn-linux-x86_64` asset on the GitHub Release;
-it is not distributed as a tar.gz archive. The same Release also contains the
-Python package artifacts.
-
-Download the `P4PVpn-linux-x86_64` asset from the Release, make it executable,
-and run it directly:
+Version-tag builds publish a single-file Linux x86_64 executable and Python
+package artifacts on the GitHub Releases page. To run the executable:
 
 ```bash
 chmod +x P4PVpn-linux-x86_64
 sudo ./P4PVpn-linux-x86_64
 ```
 
-On its first start, the binary creates `p4pvpn-config.json`,
-`p4pvpn-private-key`, and `p4pvpn-nodes.json` in the current directory.
-Alternatively, copy [config.json.example](./config.json.example), edit the
-settings, and pass it explicitly:
+The binary creates its configuration and state files in the current directory
+on first start, just like the source version.
 
-```bash
-cp config.json.example p4pvpn-config.json
-sudo ./P4PVpn-linux-x86_64 --configFile "$PWD/p4pvpn-config.json"
-```
-
-The executable is intended for Linux hosts because the VPN uses
-`/dev/net/tun`. It uses the host's shared Python runtime interface, so it is
-intended for compatible Linux systems rather than every Linux distribution
-without dependencies.
+The repository also includes `install.sh`. Running `sudo ./install.sh` installs
+the latest available release and a systemd service. Use `sudo ./install.sh
+--help` to see the source-install and uninstall options.

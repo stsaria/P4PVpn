@@ -14,6 +14,7 @@ from P4PCore.P4PRunner import P4PRunner
 from P4PCore.common.model.Ed25519Signer import Ed25519Signer
 from P4PCore.common.model.HashableEd25519PublicKey import HashableEd25519PublicKey
 from P4PCore.common.model.NodeIdentify import NodeIdentify
+from P4PCore.core.SecureNet import SecureNet
 from P4PCore.plugin.append.dht.DHT import DHT
 from P4PCore.plugin.append.nodeGossiper.NodeGossiper import NodeGossiper
 from P4PCore.plugin.append.nodeGossiper.util.NodeIdentifyConverter import bytesToNodeIdentify, nodeIdentifyToBytes
@@ -21,9 +22,18 @@ from P4PCore.plugin.append.nodeGossiper.util.NodeIdentifyConverter import bytesT
 from P4PVpn.P4PVpn import P4PVpn
 from P4PVpn.kernel.LinuxRouteManager import LinuxRouteManager
 from P4PVpn.util import AddrConverter
-from P4PVpn.util.Ipc import IpcChannel, MSG_DATA_OUT
-from P4PVpn.util.MultiProc import routeSyncLoop
-from P4PVpn.util.SessionSync import NullTunDevice, SessionDistributor, dataWorkerIpcLoop
+from P4PVpn.util.Ipc import IpcChannel, MSG_SECURE_OUT
+from P4PVpn.util.MultiProc import (
+    createReusePortSockets,
+    createWorkerIpcSockets,
+    routeSyncLoop,
+)
+from P4PVpn.util.SessionSync import (
+    NullTunDevice,
+    SessionDistributor,
+    dataWorkerIpcLoop,
+    dataWorkerPacketInterceptor,
+)
 
 
 def _parseAddr(value:str) -> tuple[str, int]:
@@ -262,11 +272,38 @@ def _resolveWorkerCount(workers:int) -> int:
         return os.cpu_count() or 1
 
 
-def _commMain(args:argparse.Namespace, channels:list[IpcChannel]) -> None:
+def _workerTunName(baseTunName:str, parentPid:int, workerIndex:int) -> str:
+    base = baseTunName.rstrip("0123456789") or "tun"
+    suffix = f"{parentPid:x}{workerIndex:x}"
+    suffix = suffix[-14:]
+    return base[:15 - len(suffix)] + suffix
+
+
+def _commMain(
+    args:argparse.Namespace,
+    channels:list[IpcChannel],
+    initialSockets:tuple[socket.socket, socket.socket] | None,
+) -> None:
     if args.sessionSyncIntervalSeconds <= 0:
         raise ValueError("sessionSyncIntervalSeconds > 0")
 
     def onVpnCreated(vpn:P4PVpn) -> None:
+        if initialSockets is not None:
+            socketsByFamily = {
+                socket.AF_INET: initialSockets[0],
+                socket.AF_INET6: initialSockets[1],
+            }
+
+            def useInitialSocket(family:int, addr:tuple[str, int]) -> socket.socket:
+                try:
+                    initialSocket = socketsByFamily.pop(family)
+                except KeyError as e:
+                    raise RuntimeError(f"No initial socket for address family {family}.") from e
+                if initialSocket.getsockname()[1] != addr[1]:
+                    raise RuntimeError("Initial socket is bound to an unexpected port.")
+                return initialSocket
+
+            vpn._runner.net._makeSocket = useInitialSocket
         vpn._runner.getLogger("P4PVpn").info(
             "Multi-process mode: %d workers (1 communication + %d data).",
             len(channels) + 1,
@@ -278,19 +315,35 @@ def _commMain(args:argparse.Namespace, channels:list[IpcChannel]) -> None:
         for channel in channels:
             asyncio.create_task(distributor.dataOutLoop(channel))
 
-    asyncio.run(amain(args, tunDevice=NullTunDevice(), onVpnCreated=onVpnCreated))
+    asyncio.run(amain(
+        args,
+        tunDevice=NullTunDevice(),
+        onVpnCreated=onVpnCreated,
+        netReusePort=True,
+    ))
 
 
-def _dataWorkerMain(args:argparse.Namespace, channel:IpcChannel, workerIndex:int) -> None:
+def _dataWorkerMain(
+    args:argparse.Namespace,
+    channel:IpcChannel,
+    peerChannel:IpcChannel,
+    peerAddresses:list[bytes],
+    workerIndex:int,
+) -> None:
     if args.routeSyncIntervalSeconds <= 0:
         raise ValueError("routeSyncIntervalSeconds > 0")
     args.workerIndex = workerIndex
-    baseTunName = args.tunName.rstrip("0123456789") or "tun"
-    tunName = f"{baseTunName}{workerIndex}"
-    asyncio.run(_dataWorkerRun(args, channel, tunName))
+    tunName = _workerTunName(args.tunName, os.getppid(), workerIndex)
+    asyncio.run(_dataWorkerRun(args, channel, peerChannel, peerAddresses, tunName))
 
 
-async def _dataWorkerRun(args:argparse.Namespace, channel:IpcChannel, tunName:str) -> None:
+async def _dataWorkerRun(
+    args:argparse.Namespace,
+    channel:IpcChannel,
+    peerChannel:IpcChannel,
+    peerAddresses:list[bytes],
+    tunName:str,
+) -> None:
     if args.privateKey is None:
         args.privateKey = _loadOrGeneratePrivateKey(args.privateKeyFile)
     handler = logging.StreamHandler()
@@ -300,8 +353,9 @@ async def _dataWorkerRun(args:argparse.Namespace, channel:IpcChannel, tunName:st
     runner = P4PRunner(
         ed25519Signer=args.privateKey,
         loggerHandlers=[handler],
-        netV4ListeningAddr=None,
-        netV6ListeningAddr=None,
+        netV4ListeningAddr=(args.listenHostV4, args.listenPort),
+        netV6ListeningAddr=(args.listenHostV6, args.listenPort),
+        netReusePort=True,
         magic=args.magicStr.encode("UTF-8")
     )
     logger = runner.getLogger("P4PVpn", level=getattr(logging, args.logLevel))
@@ -316,17 +370,46 @@ async def _dataWorkerRun(args:argparse.Namespace, channel:IpcChannel, tunName:st
         logger=logger
     )
 
-    def ipcSendTo(data:bytes, addr:tuple[str, int]) -> bool:
-        return channel.sendData(MSG_DATA_OUT, addr, data)
+    workerCount = args.workers - 1
+    workerSlot = args.workerIndex - 1
+    sessionGenerations:dict[tuple[str, int], int] = {}
+    readyGenerations:dict[tuple[str, int], int] = {}
+    runner.net.packetInterceptor = lambda data, addr: dataWorkerPacketInterceptor(
+        data,
+        addr,
+        channel,
+        peerChannel,
+        peerAddresses,
+        sessionGenerations,
+        readyGenerations,
+        workerSlot,
+        workerCount,
+    )
 
-    runner.net.sendTo = ipcSendTo
+    def ipcSendSecure(
+        data:bytes,
+        node:NodeIdentify | tuple[str, int],
+    ) -> SecureNet.SendToSecureResult:
+        addr = node.addr if isinstance(node, NodeIdentify) else node
+        if channel.sendData(MSG_SECURE_OUT, addr, data):
+            return SecureNet.SendToSecureResult.SUCCESS
+        return SecureNet.SendToSecureResult.LOW_LEVEL_ERROR
+
+    runner.secureNet.sendToSecure = ipcSendSecure
     await runner.begin()
     vpn._tunDevice.begin()
     routeTask = asyncio.create_task(
         routeSyncLoop(vpn, LinuxRouteManager(tunName), args.routeSyncIntervalSeconds)
     )
     try:
-        await dataWorkerIpcLoop(vpn, channel)
+        await dataWorkerIpcLoop(
+            vpn,
+            [channel, peerChannel],
+            channel,
+            workerSlot,
+            sessionGenerations,
+            readyGenerations,
+        )
     finally:
         routeTask.cancel()
         await asyncio.gather(routeTask, return_exceptions=True)
@@ -339,22 +422,39 @@ def _parentMain(args:argparse.Namespace) -> None:
         _loadOrGeneratePrivateKey(args.privateKeyFile)
 
     spinLoops = getattr(args, "ipcSpinLoops", 0)
-    channelPairs = [
-        socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
-        for _ in range(args.workers - 1)
-    ]
+    initialSockets = None
+    peerAddresses:list[bytes] = []
+    peerSockets:list[socket.socket] = []
+    channelPairs:list[tuple[socket.socket, socket.socket]] = []
 
     childPids:list[int] = []
     try:
+        if args.listenPort == 0:
+            port, sockV4, sockV6 = createReusePortSockets(
+                args.listenHostV4,
+                args.listenHostV6,
+            )
+            args.listenPort = port
+            initialSockets = (sockV4, sockV6)
+        peerAddresses, peerSockets = createWorkerIpcSockets(
+            args.workers - 1,
+            os.getpid(),
+        )
+        channelPairs = [
+            socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
+            for _ in range(args.workers - 1)
+        ]
         pid = os.fork()
         if pid == 0:
             try:
+                for peerSocket in peerSockets:
+                    peerSocket.close()
                 channels = []
                 for commSock, dataSock in channelPairs:
                     dataSock.close()
                     channels.append(IpcChannel(commSock, spinLoops=spinLoops))
                 args.workerIndex = 0
-                _commMain(args, channels)
+                _commMain(args, channels, initialSockets)
             except BaseException:
                 traceback.print_exc()
                 os._exit(1)
@@ -364,12 +464,29 @@ def _parentMain(args:argparse.Namespace) -> None:
             pid = os.fork()
             if pid == 0:
                 try:
+                    if initialSockets is not None:
+                        for initialSocket in initialSockets:
+                            initialSocket.close()
+                    workerSlot = index - 1
+                    peerChannel = IpcChannel(
+                        peerSockets[workerSlot],
+                        spinLoops=spinLoops,
+                    )
+                    for peerSlot, peerSocket in enumerate(peerSockets):
+                        if peerSlot != workerSlot:
+                            peerSocket.close()
                     for otherCommSock, otherDataSock in channelPairs:
                         otherCommSock.close()
                         if otherDataSock is not dataSock:
                             otherDataSock.close()
                     args.workerIndex = index
-                    _dataWorkerMain(args, IpcChannel(dataSock, spinLoops=spinLoops), index)
+                    _dataWorkerMain(
+                        args,
+                        IpcChannel(dataSock, spinLoops=spinLoops),
+                        peerChannel,
+                        peerAddresses,
+                        index,
+                    )
                 except BaseException:
                     traceback.print_exc()
                     os._exit(1)
@@ -378,6 +495,8 @@ def _parentMain(args:argparse.Namespace) -> None:
         for commSock, dataSock in channelPairs:
             commSock.close()
             dataSock.close()
+        for peerSocket in peerSockets:
+            peerSocket.close()
         while childPids:
             pid, status = os.wait()
             if pid not in childPids:
@@ -388,6 +507,14 @@ def _parentMain(args:argparse.Namespace) -> None:
     except KeyboardInterrupt:
         pass
     finally:
+        if initialSockets is not None:
+            for initialSocket in initialSockets:
+                initialSocket.close()
+        for peerSocket in peerSockets:
+            peerSocket.close()
+        for commSock, dataSock in channelPairs:
+            commSock.close()
+            dataSock.close()
         for pid in childPids:
             try:
                 os.kill(pid, signal.SIGTERM)
@@ -407,6 +534,7 @@ async def amain(
     tunDevice=None,
     externalStopEvent=None,
     onVpnCreated:Callable[[P4PVpn], None] | None=None,
+    netReusePort:bool=False,
 ) -> None:
     _ensureConfigFile(args.configFile)
     args = _applyConfig(args)
@@ -429,6 +557,7 @@ async def amain(
         loggerHandlers=[handler],
         netV4ListeningAddr=(args.listenHostV4, args.listenPort),
         netV6ListeningAddr=(args.listenHostV6, args.listenPort),
+        netReusePort=netReusePort,
         magic=args.magicStr.encode("UTF-8")
     )
     p4pVpnLogger = runner.getLogger("P4PVpn", level=getattr(logging, args.logLevel))

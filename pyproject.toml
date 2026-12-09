@@ -7,7 +7,7 @@ name = "P4PVpn"
 dynamic = ["version"]
 description = "A vpn software with P4PCore"
 dependencies = [
-    "P4PCore>=2.2a9,<3.0",
+    "P4PCore>=2.3a2,<3.0",
 ]
 license = { file = "LICENSE" }
 requires-python = ">=3.13"

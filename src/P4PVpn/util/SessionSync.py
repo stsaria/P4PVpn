@@ -1,13 +1,24 @@
 import asyncio
+from collections.abc import Sequence
 
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 
 from P4PCore.common.model.HashableEd25519PublicKey import HashableEd25519PublicKey
 from P4PCore.common.model.NodeIdentify import NodeIdentify
 from P4PCore.core.model.X25519AndAesEncrypter import X25519AndAesgcmEncrypter
-from P4PCore.core.protocol.Protocol import ModeFlag, PacketElementSize, PacketFlag, SecurePacketElementSize
+from P4PCore.core.protocol.Protocol import ModeFlag, PacketFlag, SecurePacketElementSize
 
-from P4PVpn.util.Ipc import IpcChannel, MSG_DATA_IN, MSG_DATA_OUT, MSG_SESSION_ADD, MSG_SESSION_REMOVE
+from P4PVpn.util.Ipc import (
+    IpcChannel,
+    MSG_DATA_IN,
+    MSG_DATA_OUT,
+    MSG_PACKET_TO_COMM,
+    MSG_SECURE_OUT,
+    MSG_SESSION_ACK,
+    MSG_SESSION_ADD,
+    MSG_SESSION_READY,
+    MSG_SESSION_REMOVE,
+)
 
 
 class NullTunDevice:
@@ -25,16 +36,21 @@ def exportEncrypterState(encrypter:X25519AndAesgcmEncrypter) -> dict:
     return {
         "amIFirstNodeToHello": encrypter._amIFirstNodeToHello,
         "encryptSeqWindowSize": encrypter._encryptSeqWindowSize,
+        "encryptSeqLimits": encrypter._encryptSeqLimits,
         "salt": encrypter._salt,
         "myX25519PrivateKeyBytes": encrypter._myX25519PrivateKey.private_bytes_raw(),
         "otherPartyX25519PublicKeyBytes": encrypter._otherPartyX25519PublicKeyBytes,
+        "seq": encrypter._seq,
+        "otherPartySeq": encrypter._otherPartySeq,
+        "otherPartySeqBitmap": encrypter._otherPartySeqBitmap,
     }
 
 
 def importEncrypterState(state:dict) -> X25519AndAesgcmEncrypter:
     encrypter = X25519AndAesgcmEncrypter(
         state["amIFirstNodeToHello"],
-        state["encryptSeqWindowSize"]
+        state["encryptSeqWindowSize"],
+        state["encryptSeqLimits"],
     )
     encrypter._myX25519PrivateKey = X25519PrivateKey.from_private_bytes(
         state["myX25519PrivateKeyBytes"]
@@ -45,15 +61,68 @@ def importEncrypterState(state:dict) -> X25519AndAesgcmEncrypter:
     encrypter.salt = state["salt"]
     encrypter.otherPartyX25519PublicKeyBytes = state["otherPartyX25519PublicKeyBytes"]
     encrypter.derive()
+    encrypter._seq = state["seq"]
+    encrypter._otherPartySeq = state["otherPartySeq"]
+    encrypter._otherPartySeqBitmap = state["otherPartySeqBitmap"]
     return encrypter
+
+
+def secureMainDataSequence(data:bytes) -> int | None:
+    if (
+        len(data) < 2 + SecurePacketElementSize.SEQ
+        or data[0] != PacketFlag.SECURE
+        or data[1] != ModeFlag.MAIN_DATA
+    ):
+        return None
+    return int.from_bytes(data[2:2 + SecurePacketElementSize.SEQ], "big")
+
+
+def dataWorkerPacketInterceptor(
+    data:bytes,
+    addr:tuple[str, int],
+    channel:IpcChannel,
+    peerChannel:IpcChannel | None,
+    peerAddresses:Sequence[str | bytes],
+    sessionGenerations:dict[tuple[str, int], int],
+    readyGenerations:dict[tuple[str, int], int],
+    workerSlot:int,
+    workerCount:int,
+) -> bool:
+    if workerCount <= 0 or not 0 <= workerSlot < workerCount:
+        raise ValueError("workerSlot must identify a data worker.")
+    seq = secureMainDataSequence(data)
+    if seq is not None:
+        addrGeneration = sessionGenerations.get(addr)
+        if addrGeneration is None or readyGenerations.get(addr) != addrGeneration:
+            channel.sendData(MSG_PACKET_TO_COMM, addr, data)
+            return True
+        targetSlot = seq % workerCount
+        if targetSlot == workerSlot:
+            return False
+        if peerChannel is None or targetSlot >= len(peerAddresses):
+            raise RuntimeError(f"No direct IPC channel for data worker {targetSlot}.")
+        peerChannel.sendDataTo(
+            MSG_DATA_IN,
+            addr,
+            data,
+            peerAddresses[targetSlot],
+        )
+        return True
+    channel.sendData(MSG_PACKET_TO_COMM, addr, data)
+    return True
 
 
 class SessionDistributor:
     def __init__(self, vpn, channels:list[IpcChannel]):
         self._vpn = vpn
         self._channels = channels
-        self._assignments:dict[tuple[str, int], int] = {}
         self._exported:dict[tuple[str, int], tuple[object, str | None]] = {}
+        self._sessionPayloads:dict[tuple[str, int], dict] = {}
+        self._pendingSessionAcks:dict[tuple[str, int], tuple[int, set[int]]] = {}
+        self._pendingSessionAdds:dict[tuple[str, int], set[int]] = {}
+        self._readySessions:dict[tuple[str, int], int] = {}
+        self._pendingReadyMessages:dict[tuple[str, int], set[int]] = {}
+        self._nextSessionGeneration = 0
         self._reportedDropCount = 0
 
     @property
@@ -70,8 +139,11 @@ class SessionDistributor:
         secureNet = self._secureNet
         encrypter = secureNet._encrypters[addr]
         virtualIp, node = self._nodeForAddr(addr)
+        self._nextSessionGeneration += 1
+        generation = self._nextSessionGeneration
         payload = {
             "addr": addr,
+            "generation": generation,
             "publicKeyBytes": secureNet._confirmedAddrsToEd25519PublicKeys[addr].publicKeyBytes,
             "virtualIp": virtualIp,
             "node": None if node is None else (
@@ -81,30 +153,93 @@ class SessionDistributor:
             ),
             "encrypterState": exportEncrypterState(encrypter),
         }
-        self._channels[self._assignments[addr]].sendControl(MSG_SESSION_ADD, payload)
+        self._sessionPayloads[addr] = payload
+        self._pendingSessionAcks[addr] = (
+            generation,
+            set(range(len(self._channels))),
+        )
+        self._pendingSessionAdds[addr] = set()
+        self._readySessions.pop(addr, None)
+        self._pendingReadyMessages.pop(addr, None)
+        for slot, channel in enumerate(self._channels):
+            if not channel.sendControl(MSG_SESSION_ADD, payload):
+                self._pendingSessionAdds[addr].add(slot)
         self._exported[addr] = (encrypter, virtualIp)
 
-    def _assign(self, addr:tuple[str, int]) -> int:
-        counts = [0] * len(self._channels)
-        for slot in self._assignments.values():
-            counts[slot] += 1
-        slot = counts.index(min(counts))
-        self._assignments[addr] = slot
-        self._sendSessionAdd(addr)
-        return slot
+    def _ackSession(self, payload:dict, channel:IpcChannel) -> None:
+        addr = payload["addr"]
+        generation = payload["generation"]
+        workerSlot = self._channels.index(channel)
+        if payload["workerSlot"] != workerSlot:
+            raise ValueError("Session acknowledgement came from the wrong worker.")
+        pending = self._pendingSessionAcks.get(addr)
+        if (
+            pending is None
+            or pending[0] != generation
+            or workerSlot not in pending[1]
+        ):
+            return
+        pending[1].remove(workerSlot)
+        if pending[1]:
+            return
 
-    def intercept(self, data:bytes, addr:tuple[str, int]) -> bool:
-        if len(data) < PacketElementSize.PACKET_FLAG + SecurePacketElementSize.MODE_FLAG:
+        self._pendingSessionAcks.pop(addr, None)
+        self._readySessions[addr] = generation
+        pendingMessages = set(range(len(self._channels)))
+        self._pendingReadyMessages[addr] = pendingMessages
+        readyPayload = {"addr": addr, "generation": generation}
+        for slot, channel in enumerate(self._channels):
+            if channel.sendControl(MSG_SESSION_READY, readyPayload):
+                pendingMessages.discard(slot)
+        if not pendingMessages:
+            self._pendingReadyMessages.pop(addr, None)
+
+    def _retrySessionMessages(self) -> None:
+        for addr, slots in list(self._pendingSessionAdds.items()):
+            payload = self._sessionPayloads[addr]
+            for slot in tuple(slots):
+                if self._channels[slot].sendControl(MSG_SESSION_ADD, payload):
+                    slots.discard(slot)
+            if not slots:
+                self._pendingSessionAdds.pop(addr, None)
+        for addr, slots in list(self._pendingReadyMessages.items()):
+            payload = {
+                "addr": addr,
+                "generation": self._readySessions[addr],
+            }
+            for slot in tuple(slots):
+                if self._channels[slot].sendControl(MSG_SESSION_READY, payload):
+                    slots.discard(slot)
+            if not slots:
+                self._pendingReadyMessages.pop(addr, None)
+
+    def _routeMainData(self, data:bytes, addr:tuple[str, int]) -> bool:
+        seq = secureMainDataSequence(data)
+        if (
+            seq is None
+            or not self._channels
+            or addr not in self._secureNet._encrypters
+        ):
             return False
-        elif data[0] != PacketFlag.SECURE or data[1] != ModeFlag.MAIN_DATA:
-            return False
-        slot = self._assignments.get(addr)
-        if slot is None:
-            if addr not in self._secureNet._encrypters:
-                return False
-            slot = self._assign(addr)
+        exported = self._exported.get(addr)
+        virtualIp, _ = self._nodeForAddr(addr)
+        if exported is None or exported[0] is not self._secureNet._encrypters[addr] or (
+            virtualIp is not None and exported[1] != virtualIp
+        ):
+            self._sendSessionAdd(addr)
+        slot = seq % len(self._channels)
+        if slot in self._pendingSessionAdds.get(addr, set()):
+            payload = self._sessionPayloads[addr]
+            if not self._channels[slot].sendControl(MSG_SESSION_ADD, payload):
+                return True
+            self._pendingSessionAdds[addr].discard(slot)
+            if not self._pendingSessionAdds[addr]:
+                self._pendingSessionAdds.pop(addr, None)
         self._channels[slot].sendData(MSG_DATA_IN, addr, data)
         return True
+
+    def intercept(self, data:bytes, addr:tuple[str, int]) -> bool:
+        return self._routeMainData(data, addr)
 
     async def syncLoop(self, intervalSeconds:float) -> None:
         while True:
@@ -113,7 +248,7 @@ class SessionDistributor:
             for addr, encrypter in list(secureNet._encrypters.items()):
                 exported = self._exported.get(addr)
                 if exported is None:
-                    self._assign(addr)
+                    self._sendSessionAdd(addr)
                     continue
                 virtualIp, _ = self._nodeForAddr(addr)
                 if exported[0] is not encrypter or (
@@ -122,13 +257,15 @@ class SessionDistributor:
                     self._sendSessionAdd(addr)
             for addr in list(self._exported):
                 if addr not in secureNet._encrypters:
-                    slot = self._assignments.pop(addr, None)
                     self._exported.pop(addr, None)
-                    if slot is not None:
-                        self._channels[slot].sendControl(
-                            MSG_SESSION_REMOVE,
-                            {"addr": addr}
-                        )
+                    self._sessionPayloads.pop(addr, None)
+                    self._pendingSessionAcks.pop(addr, None)
+                    self._pendingSessionAdds.pop(addr, None)
+                    self._readySessions.pop(addr, None)
+                    self._pendingReadyMessages.pop(addr, None)
+                    for channel in self._channels:
+                        channel.sendControl(MSG_SESSION_REMOVE, {"addr": addr})
+            self._retrySessionMessages()
             dropCount = sum(channel.sendDropCount for channel in self._channels)
             if dropCount > self._reportedDropCount:
                 self._reportedDropCount = dropCount
@@ -139,8 +276,29 @@ class SessionDistributor:
     async def dataOutLoop(self, channel:IpcChannel) -> None:
         while True:
             for msgType, addr, payload in await channel.recvBatch():
+                if msgType == MSG_SESSION_ACK:
+                    if addr is not None or not isinstance(payload, dict):
+                        raise ValueError("Invalid session acknowledgement over IPC.")
+                    self._ackSession(payload, channel)
+                    continue
+                if addr is None or not isinstance(payload, bytes):
+                    raise ValueError("Invalid message received over IPC.")
                 if msgType == MSG_DATA_OUT:
                     self._vpn._runner.net.sendTo(payload, addr)
+                elif msgType == MSG_PACKET_TO_COMM:
+                    if not self._routeMainData(payload, addr):
+                        await self._vpn._runner.baseUserNet.handle(payload, addr)
+                elif msgType == MSG_SECURE_OUT:
+                    result = self._vpn._runner.secureNet.sendToSecure(payload, addr)
+                    if result != self._vpn._runner.secureNet.SendToSecureResult.SUCCESS:
+                        self._vpn._logger.warning(
+                            "Failed to send secure packet to %s:%s: %s.",
+                            addr[0],
+                            addr[1],
+                            result.name,
+                        )
+                else:
+                    raise ValueError(f"Unexpected IPC message type: {msgType}.")
 
 
 def installSession(vpn, payload:dict) -> None:
@@ -170,18 +328,81 @@ def removeSession(vpn, payload:dict) -> None:
             vpn._virtualIpToNode.pop(virtualIp, None)
 
 
-async def dataWorkerIpcLoop(vpn, channel:IpcChannel) -> None:
+async def dataWorkerIpcLoop(
+    vpn,
+    channels:list[IpcChannel],
+    communicationChannel:IpcChannel,
+    workerSlot:int,
+    sessionGenerations:dict[tuple[str, int], int],
+    readyGenerations:dict[tuple[str, int], int],
+) -> None:
     reportedDropCount = 0
-    while True:
-        for msgType, addr, payload in await channel.recvBatch():
-            if msgType == MSG_DATA_IN:
-                await vpn._runner.baseUserNet.handle(payload, addr)
-            elif msgType == MSG_SESSION_ADD:
-                installSession(vpn, payload)
-            elif msgType == MSG_SESSION_REMOVE:
-                removeSession(vpn, payload)
-        if channel.sendDropCount > reportedDropCount:
-            reportedDropCount = channel.sendDropCount
-            vpn._logger.warning(
-                "Dropped IPC packets (data to comm): %d", reportedDropCount
-            )
+
+    async def readLoop(channel:IpcChannel) -> None:
+        nonlocal reportedDropCount
+        while True:
+            for msgType, addr, payload in await channel.recvBatch():
+                if msgType == MSG_DATA_IN:
+                    if addr is None or not isinstance(payload, bytes):
+                        raise ValueError("Invalid data packet received over IPC.")
+                    await vpn._runner.baseUserNet.handle(payload, addr)
+                    generation = sessionGenerations.get(addr)
+                    if (
+                        generation is not None
+                        and readyGenerations.get(addr) != generation
+                    ):
+                        communicationChannel.sendControl(
+                            MSG_SESSION_ACK,
+                            {
+                                "addr": addr,
+                                "generation": generation,
+                                "workerSlot": workerSlot,
+                            },
+                        )
+                elif msgType == MSG_SESSION_ADD:
+                    if channel is not communicationChannel or not isinstance(payload, dict):
+                        raise ValueError("Invalid session addition over IPC.")
+                    addr = payload["addr"]
+                    generation = payload["generation"]
+                    if sessionGenerations.get(addr) != generation:
+                        installSession(vpn, payload)
+                        sessionGenerations[addr] = generation
+                        readyGenerations.pop(addr, None)
+                    communicationChannel.sendControl(
+                        MSG_SESSION_ACK,
+                        {
+                            "addr": addr,
+                            "generation": generation,
+                            "workerSlot": workerSlot,
+                        },
+                    )
+                elif msgType == MSG_SESSION_READY:
+                    if channel is not communicationChannel or not isinstance(payload, dict):
+                        raise ValueError("Invalid session readiness message over IPC.")
+                    addr = payload["addr"]
+                    generation = payload["generation"]
+                    if sessionGenerations.get(addr) == generation:
+                        readyGenerations[addr] = generation
+                elif msgType == MSG_SESSION_REMOVE:
+                    if channel is not communicationChannel or not isinstance(payload, dict):
+                        raise ValueError("Invalid session removal over IPC.")
+                    addr = payload["addr"]
+                    removeSession(vpn, payload)
+                    sessionGenerations.pop(addr, None)
+                    readyGenerations.pop(addr, None)
+                else:
+                    raise ValueError(f"Unexpected IPC message type: {msgType}.")
+            dropCount = sum(channel.sendDropCount for channel in channels)
+            if dropCount > reportedDropCount:
+                reportedDropCount = dropCount
+                vpn._logger.warning(
+                    "Dropped IPC packets (data workers): %d", reportedDropCount
+                )
+
+    tasks = [asyncio.create_task(readLoop(channel)) for channel in channels]
+    try:
+        await asyncio.gather(*tasks)
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)

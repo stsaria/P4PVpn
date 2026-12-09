@@ -6,6 +6,17 @@ MSG_DATA_IN = 1
 MSG_DATA_OUT = 2
 MSG_SESSION_ADD = 3
 MSG_SESSION_REMOVE = 4
+MSG_PACKET_TO_COMM = 5
+MSG_SECURE_OUT = 6
+MSG_SESSION_ACK = 7
+MSG_SESSION_READY = 8
+
+_DATA_MESSAGE_TYPES = {
+    MSG_DATA_IN,
+    MSG_DATA_OUT,
+    MSG_PACKET_TO_COMM,
+    MSG_SECURE_OUT,
+}
 
 _RECV_BUFFER_SIZE = 262144
 _SOCKET_BUFFER_SIZE = 4194304
@@ -56,6 +67,23 @@ class IpcChannel:
             self.sendDropCount += 1
             return False
 
+    def sendDataTo(
+        self,
+        msgType:int,
+        addr:tuple[str, int],
+        packet:bytes,
+        targetAddress:str | bytes,
+    ) -> bool:
+        try:
+            self._sock.sendto(
+                bytes((msgType,)) + _packAddr(addr) + packet,
+                targetAddress,
+            )
+            return True
+        except (BlockingIOError, OSError):
+            self.sendDropCount += 1
+            return False
+
     def sendControl(self, msgType:int, payload:dict) -> bool:
         try:
             self._sock.send(bytes((msgType,)) + pickle.dumps(payload))
@@ -66,7 +94,7 @@ class IpcChannel:
 
     def _parse(self, data:bytes) -> tuple[int, tuple[str, int] | None, bytes | dict | None]:
         msgType = data[0]
-        if msgType in (MSG_DATA_IN, MSG_DATA_OUT):
+        if msgType in _DATA_MESSAGE_TYPES:
             addr, offset = _unpackAddr(data, 1)
             return msgType, addr, data[offset:]
         return msgType, None, pickle.loads(data[1:])
