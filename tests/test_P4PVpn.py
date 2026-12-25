@@ -5,7 +5,7 @@ import pytest
 
 from P4PCore.P4PRunner import P4PRunner
 from P4PCore.common.model.NodeIdentify import NodeIdentify
-from P4PCore.plugin.append.dht.DHT import DHT
+from P4PCore.plugin.append.nodeDht.NodeDHT import NodeDHT
 from P4PCore.plugin.append.nodeGossiper.NodeGossiper import NodeGossiper
 from P4PCore.plugin.append.nodeGossiper.event.NodeAddedToGossiperEvent import NodeAddedToGossiperEvent
 
@@ -31,19 +31,19 @@ class MockTunDevice:
 
 def _makeRealVpn(keySet=None, tunDevice=None):
     runner = P4PRunner()
-    dht = DHT(runner,)
+    nodeDht = NodeDHT(runner,)
     nodeGossiper = NodeGossiper(runner, syncIntervalSeconds=0.05)
     tun = tunDevice or MockTunDevice()
     vpn = P4PVpn(
         runner,
-        dht,
+        nodeDht,
         nodeGossiper,
         heartbeatIntervalSeconds=0.1,
         heartbeatTimeoutSeconds=0.1,
         networksNodePublicKeys=set(keySet or ()),
         tunDevice=tun,
     )
-    return runner, dht, nodeGossiper, vpn, tun
+    return runner, nodeDht, nodeGossiper, vpn, tun
 
 @pytest.mark.asyncio
 async def testNodeDiscoveryEventStartsSecureHelloForAllowedPeer():

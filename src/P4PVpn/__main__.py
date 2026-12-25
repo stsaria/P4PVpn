@@ -15,7 +15,7 @@ from P4PCore.common.model.Ed25519Signer import Ed25519Signer
 from P4PCore.common.model.HashableEd25519PublicKey import HashableEd25519PublicKey
 from P4PCore.common.model.NodeIdentify import NodeIdentify
 from P4PCore.core.SecureNet import SecureNet
-from P4PCore.plugin.append.dht.DHT import DHT
+from P4PCore.plugin.append.nodeDht.NodeDHT import NodeDHT
 from P4PCore.plugin.append.nodeGossiper.NodeGossiper import NodeGossiper
 from P4PCore.plugin.append.nodeGossiper.util.NodeIdentifyConverter import bytesToNodeIdentify, nodeIdentifyToBytes
 
@@ -359,11 +359,11 @@ async def _dataWorkerRun(
         magic=args.magicStr.encode("UTF-8")
     )
     logger = runner.getLogger("P4PVpn", level=getattr(logging, args.logLevel))
-    dht = DHT(runner, set())
+    nodeDht = NodeDHT(runner, set())
     nodeGossiper = NodeGossiper(runner, bootstrapNodes=set())
     vpn = P4PVpn(
         runner,
-        dht,
+        nodeDht,
         nodeGossiper,
         networksNodePublicKeys=set(args.peerPublicKey),
         tunName=tunName,
@@ -571,7 +571,7 @@ async def amain(
         AddrConverter.ed25519PublicKeyToIp(args.privateKey.publicKey),
     )
 
-    dht = DHT(
+    dht = NodeDHT(
         runner,
         bootstrapNodes
     )

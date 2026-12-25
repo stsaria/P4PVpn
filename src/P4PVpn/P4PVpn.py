@@ -6,7 +6,7 @@ import struct
 import uuid
 
 from P4PCore.P4PRunner import P4PRunner
-from P4PCore.plugin.append.dht.DHT import DHT
+from P4PCore.plugin.append.nodeDht.NodeDHT import NodeDHT
 from P4PCore.plugin.append.nodeGossiper.NodeGossiper import NodeGossiper
 from P4PCore.core.abstract.NetHandler import NetHandler
 from P4PCore.common.model.HashableEd25519PublicKey import HashableEd25519PublicKey
@@ -28,7 +28,7 @@ class P4PVpn(NetHandler):
     def __init__(
         self,
         runner:P4PRunner,
-        dht:DHT,
+        nodeDht:NodeDHT,
         nodeGossiper:NodeGossiper,
         heartbeatIntervalSeconds:float=5.0,
         heartbeatTimeoutSeconds:float=5.0,
@@ -52,7 +52,7 @@ class P4PVpn(NetHandler):
             raise ValueError("connectRetryIntervalSeconds > 0")
 
         self._runner:P4PRunner = runner
-        self._dht = dht
+        self._dht = nodeDht
         self._nodeGossiper:NodeGossiper = nodeGossiper
         self._networksNodePublicKeyBytes:set[bytes] = set([k.publicKeyBytes for k in networksNodePublicKeys] or ())
         self._heartbeatIntervalSeconds:float = heartbeatIntervalSeconds
