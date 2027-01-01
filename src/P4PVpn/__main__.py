@@ -180,7 +180,7 @@ def _ensureConfigFile(path:Path) -> None:
                 "listenHostV6": "::",
                 "listenPort": 0,
                 "logLevel": "INFO",
-                "magicStr": "P4P6",
+                "magicStr": "P4P7",
                 "bootstrapNodes": [],
                 "vpnPeerNodes": [],
             },
