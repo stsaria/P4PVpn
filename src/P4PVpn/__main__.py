@@ -193,6 +193,20 @@ def _ensureConfigFile(path:Path) -> None:
 
 
 def _loadNodes(path:Path) -> set[NodeIdentify]:
+    if path.suffix.lower() == ".json":
+        value = _loadJson(path)
+        nodes = set()
+        for encodedNode in value.get("nodes", []):
+            if not isinstance(encodedNode, str):
+                continue
+            try:
+                node = bytesToNodeIdentify(bytes.fromhex(encodedNode))
+            except ValueError:
+                continue
+            if node is not None and node.ip and node.port:
+                nodes.add(node)
+        return nodes
+
     nodes = set()
     if not path.exists():
         return nodes
@@ -212,6 +226,21 @@ def _loadNodes(path:Path) -> set[NodeIdentify]:
 def _saveNodes(path:Path, nodes:set[NodeIdentify]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporaryPath = path.with_suffix(path.suffix + ".tmp")
+    if path.suffix.lower() == ".json":
+        value = {
+            "nodes": sorted(
+                nodeIdentifyToBytes(node).hex()
+                for node in nodes
+                if node.ip and node.port
+            )
+        }
+        with temporaryPath.open("w", encoding="utf-8") as file:
+            json.dump(value, file, indent=2)
+            file.write("\n")
+        os.chmod(temporaryPath, 0o600)
+        temporaryPath.replace(path)
+        return
+
     ids = sorted(
         _nodeIdentifyToId(node)
         for node in nodes

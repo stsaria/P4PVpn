@@ -5,6 +5,7 @@ import pytest
 
 from P4PCore.common.model.Signer import Signer
 from P4PCore.common.model.NodeIdentify import NodeIdentify
+from P4PCore.plugin.append.nodeDht.util.NodeIdentifyConverter import nodeIdentifyToBytes
 
 from P4PVpn.__main__ import (
     _applyConfig,
@@ -212,13 +213,19 @@ def testConfigFileIsGeneratedOnlyWhenMissing(tmp_path):
     assert path.stat().st_mode & 0o777 == 0o600
 
 
-def testNodeStateRoundTripUsesNodeIdentifyConverter(tmp_path):
+def testLegacyJsonNodeStateRoundTripUsesNodeIdentifyConverter(tmp_path):
     node = NodeIdentify(
         ip="127.0.0.1",
         port=4000,
         publicKey=Signer(bytes(32)).publicKey,
     )
     path = tmp_path / "nodes.json"
+
+    path.write_text(
+        json.dumps({"nodes": [nodeIdentifyToBytes(node).hex()]}),
+        encoding="utf-8",
+    )
+    assert _loadNodes(path) == {node}
 
     _saveNodes(path, {node})
 
