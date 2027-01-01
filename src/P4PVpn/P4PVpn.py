@@ -7,15 +7,13 @@ import uuid
 
 from P4PCore.P4PRunner import P4PRunner
 from P4PCore.plugin.append.nodeDht.NodeDHT import NodeDHT
-from P4PCore.plugin.append.nodeGossiper.NodeGossiper import NodeGossiper
 from P4PCore.core.abstract.NetHandler import NetHandler
-from P4PCore.common.model.HashableEd25519PublicKey import HashableEd25519PublicKey
+from P4PCore.common.model.HashableMLDSA65PublicKey import HashableMLDSA65PublicKey
 from P4PCore.common.model.NodeIdentify import NodeIdentify
 from P4PCore.common.manager.Events import EventListener
 from P4PCore.core.event.SecureNetStartedToHelloOnRecver import SecureNetStartedToHelloOnRecver
 from P4PCore.core.event.SecureNetFinishedToHelloOnRecverEvent import SecureNetFinishedToHelloOnRecverEvent, SecureNetFinishedToHelloOnRecverEventResult
-from P4PCore.plugin.append.nodeGossiper.event.NodeAddedToGossiperEvent import NodeAddedToGossiperEvent
-from P4PCore.core.protocol.Protocol import MAX_DATA_SIZE_ON_ENCRYPTED_AES_EXCLUDING_MAGIC
+from P4PCore.core.protocol.Protocol import MAX_DATA_SIZE_ON_SECURE_NET_EXCLUDING_MAGIC
 
 from P4PVpn.kernel.LinuxTunDevice import LinuxTunDevice
 from P4PVpn.util import AddrConverter
@@ -29,13 +27,12 @@ class P4PVpn(NetHandler):
         self,
         runner:P4PRunner,
         nodeDht:NodeDHT,
-        nodeGossiper:NodeGossiper,
         heartbeatIntervalSeconds:float=5.0,
         heartbeatTimeoutSeconds:float=5.0,
         heartbeatAcceptFailureCount:int=3,
         dhtFindNodeRetryIntervalSeconds:float=1.0,
         connectRetryIntervalSeconds:float=10.0,
-        networksNodePublicKeys:set[HashableEd25519PublicKey] | None=None,
+        networksNodePublicKeys:set[HashableMLDSA65PublicKey] | None=None,
         tunDevice:LinuxTunDevice | None=None,
         tunName:str="tun0",
         logger:Logger | None=None
@@ -53,7 +50,6 @@ class P4PVpn(NetHandler):
 
         self._runner:P4PRunner = runner
         self._dht = nodeDht
-        self._nodeGossiper:NodeGossiper = nodeGossiper
         self._networksNodePublicKeyBytes:set[bytes] = set([k.publicKeyBytes for k in networksNodePublicKeys] or ())
         self._heartbeatIntervalSeconds:float = heartbeatIntervalSeconds
         self._heartbeatTimeoutSeconds:float = heartbeatTimeoutSeconds
@@ -71,7 +67,7 @@ class P4PVpn(NetHandler):
         self._logger = logger or self._runner.getLogger("P4PVpn")
 
         self._tunDevice:LinuxTunDevice = tunDevice or LinuxTunDevice(
-            AddrConverter.ed25519PublicKeyToIp(self._runner.ed25519Signer.publicKey),
+            AddrConverter.publicKeyToIp(self._runner.signer.publicKey),
             self._onTunPacket,
             ifname=tunName
         )
@@ -85,32 +81,8 @@ class P4PVpn(NetHandler):
 
     @EventListener
     async def onSecureNetStartedToHello(self, e:SecureNetStartedToHelloOnRecver) -> None:
-        if e.hashableEd25519PublicKey.publicKeyBytes not in self._networksNodePublicKeyBytes:
+        if e.publicKey.publicKeyBytes not in self._networksNodePublicKeyBytes:
             e.cancel()
-
-    @EventListener
-    def onNodeAddedToGossiper(self, e:NodeAddedToGossiperEvent) -> None:
-        node = e.addedNodeIdentify
-        if node is None or node.hashableEd25519PublicKey.publicKeyBytes not in self._networksNodePublicKeyBytes:
-            return
-        if node.addr in self._secureConnectionTasks:
-            return
-
-        self._logger.info(
-            "Node added to gossiper. Connecting to %s:%s (%s).",
-            node.ip,
-            node.port,
-            node.hashableEd25519PublicKey.publicKeyBytes.hex(),
-        )
-        if dhtTask := self._dhtFindNodeTasks.get(node.hashableEd25519PublicKey.publicKeyBytes):
-            dhtTask.cancel()
-        task = asyncio.create_task(self._connectToNode(node))
-        self._secureConnectionTasks[node.addr] = task
-        task.add_done_callback(
-            lambda completedTask, addr=node.addr: self._secureConnectionTasks.pop(addr, None)
-            if self._secureConnectionTasks.get(addr) is completedTask
-            else None
-        )
 
     @EventListener
     async def onSecureNetFinishedToHello(self, e:SecureNetFinishedToHelloOnRecverEvent) -> None:
@@ -123,7 +95,7 @@ class P4PVpn(NetHandler):
             )
             return
 
-        publicKey = self._runner.secureNet.confirmedAddrsToEd25519PublicKeys.get(e.addr)
+        publicKey = self._runner.secureNet.confirmedAddrsToPublicKeys.get(e.addr)
         if publicKey is None or publicKey.publicKeyBytes not in self._networksNodePublicKeyBytes:
             self._logger.warning(
                 "Incoming secure connection from %s:%s is not allowed.",
@@ -135,7 +107,7 @@ class P4PVpn(NetHandler):
         node = NodeIdentify(
             ip=e.addr[0],
             port=e.addr[1],
-            hashableEd25519PublicKey=publicKey
+            publicKey=publicKey
         )
         self._logger.info(
             "Secure connection established with %s:%s (%s).",
@@ -143,7 +115,7 @@ class P4PVpn(NetHandler):
             node.port,
             publicKey.publicKeyBytes.hex(),
         )
-        self._virtualIpToNode[AddrConverter.ed25519PublicKeyToIp(publicKey)] = node
+        self._virtualIpToNode[AddrConverter.publicKeyToIp(publicKey)] = node
 
         if e.addr in self._heartbeatTasks:
             return
@@ -166,10 +138,10 @@ class P4PVpn(NetHandler):
                     "Secure connection established with %s:%s (%s).",
                     node.ip,
                     node.port,
-                    node.hashableEd25519PublicKey.publicKeyBytes.hex(),
+                    node.publicKey.publicKeyBytes.hex(),
                 )
                 self._virtualIpToNode[
-                    AddrConverter.ed25519PublicKeyToIp(node.hashableEd25519PublicKey)
+                    AddrConverter.publicKeyToIp(node.publicKey)
                 ] = node
                 if node.addr not in self._heartbeatTasks:
                     task = asyncio.create_task(self._heartbeat(node))
@@ -184,7 +156,7 @@ class P4PVpn(NetHandler):
                 "Secure connection failed for %s:%s (%s): %s. Retrying.",
                 node.ip,
                 node.port,
-                node.hashableEd25519PublicKey.publicKeyBytes.hex(),
+                node.publicKey.publicKeyBytes.hex(),
                 result.name,
             )
             await asyncio.sleep(
@@ -203,18 +175,18 @@ class P4PVpn(NetHandler):
                 await asyncio.sleep(self._heartbeatIntervalSeconds)
                 i = 0
 
-        virtualIp = AddrConverter.ed25519PublicKeyToIp(node.hashableEd25519PublicKey)
+        virtualIp = AddrConverter.publicKeyToIp(node.publicKey)
         if self._virtualIpToNode.get(virtualIp) == node:
             self._virtualIpToNode.pop(virtualIp, None)
         self._logger.warning(
             "Secure connection lost with %s:%s (%s).",
             node.ip,
             node.port,
-            node.hashableEd25519PublicKey.publicKeyBytes.hex(),
+            node.publicKey.publicKeyBytes.hex(),
         )
         self._runner.secureNet.bye(node)
         if (
-            node.hashableEd25519PublicKey.publicKeyBytes in self._networksNodePublicKeyBytes
+            node.publicKey.publicKeyBytes in self._networksNodePublicKeyBytes
             and node.addr not in self._secureConnectionTasks
         ):
             task = asyncio.create_task(self._connectToNode(node))
@@ -240,7 +212,7 @@ class P4PVpn(NetHandler):
             return
             
         maxPayloadSize = (
-            MAX_DATA_SIZE_ON_ENCRYPTED_AES_EXCLUDING_MAGIC
+            MAX_DATA_SIZE_ON_SECURE_NET_EXCLUDING_MAGIC
             -len(self._runner.magic)
         )
         if len(VPN_PACKET_FLAG) + len(packet) <= maxPayloadSize:
@@ -297,7 +269,7 @@ class P4PVpn(NetHandler):
         except Exception as e:
             self._logger.debug("Error handling VPN packet from %s:%s: %s" % (addr[0], addr[1], e))
 
-    async def _findNodeDHTAndPutConnectQueue(self, publicKey:HashableEd25519PublicKey, retryIntervalSeconds:float) -> None:
+    async def _findNodeDHTAndPutConnectQueue(self, publicKey:HashableMLDSA65PublicKey, retryIntervalSeconds:float) -> None:
         node = await self._dht.findNodeDirectly(publicKey, retryIntervalSeconds)
         if node.addr in self._secureConnectionTasks:
             return
@@ -312,11 +284,10 @@ class P4PVpn(NetHandler):
     async def begin(self) -> None:
         await self._runner.begin()
         await self._dht.begin()
-        await self._nodeGossiper.begin()
         self._tunDevice.begin()
 
         for pKB in self._networksNodePublicKeyBytes:
-            task = asyncio.create_task(self._findNodeDHTAndPutConnectQueue(HashableEd25519PublicKey(pKB), self._dhtFindNodeRetryIntervalSeconds))
+            task = asyncio.create_task(self._findNodeDHTAndPutConnectQueue(HashableMLDSA65PublicKey(pKB), self._dhtFindNodeRetryIntervalSeconds))
             self._dhtFindNodeTasks[pKB] = task
             task.add_done_callback(
                 lambda completedTask, pKB=pKB: self._dhtFindNodeTasks.pop(pKB, None)
@@ -333,6 +304,5 @@ class P4PVpn(NetHandler):
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
         self._tunDevice.end()
-        await self._nodeGossiper.end()
         await self._dht.end()
         await self._runner.end()

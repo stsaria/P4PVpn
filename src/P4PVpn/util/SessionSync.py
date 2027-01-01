@@ -1,12 +1,19 @@
 import asyncio
 from collections.abc import Sequence
 
-from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
+from cryptography.hazmat.primitives.hashes import SHA256
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
 
-from P4PCore.common.model.HashableEd25519PublicKey import HashableEd25519PublicKey
+from P4PCore.common.model.HashableMLDSA65PublicKey import HashableMLDSA65PublicKey
 from P4PCore.common.model.NodeIdentify import NodeIdentify
-from P4PCore.core.model.X25519AndAesEncrypter import X25519AndAesgcmEncrypter
-from P4PCore.core.protocol.Protocol import ModeFlag, PacketFlag, SecurePacketElementSize
+from P4PCore.core.model.Encrypter import Encrypter
+from P4PCore.core.protocol.Protocol import (
+    CHACHA20_POLY1305_KEY_INFO,
+    ModeFlag,
+    PacketFlag,
+    SecurePacketElementSize,
+)
 
 from P4PVpn.util.Ipc import (
     IpcChannel,
@@ -32,38 +39,48 @@ class NullTunDevice:
         pass
 
 
-def exportEncrypterState(encrypter:X25519AndAesgcmEncrypter) -> dict:
+def exportEncrypterState(encrypter:Encrypter) -> dict:
+    if encrypter._sharedSecret is None:
+        raise ValueError("Cannot export an Encrypter before key derivation.")
     return {
+        "format": "P4PCore-Encrypter-v1",
         "amIFirstNodeToHello": encrypter._amIFirstNodeToHello,
         "encryptSeqWindowSize": encrypter._encryptSeqWindowSize,
         "encryptSeqLimits": encrypter._encryptSeqLimits,
         "salt": encrypter._salt,
-        "myX25519PrivateKeyBytes": encrypter._myX25519PrivateKey.private_bytes_raw(),
-        "otherPartyX25519PublicKeyBytes": encrypter._otherPartyX25519PublicKeyBytes,
+        "sharedSecret": encrypter._sharedSecret,
         "seq": encrypter._seq,
         "otherPartySeq": encrypter._otherPartySeq,
         "otherPartySeqBitmap": encrypter._otherPartySeqBitmap,
+        "encryptNoncePrefix": encrypter._encryptNoncePrefix,
+        "decryptNoncePrefix": encrypter._decryptNoncePrefix,
     }
 
 
-def importEncrypterState(state:dict) -> X25519AndAesgcmEncrypter:
-    encrypter = X25519AndAesgcmEncrypter(
+def importEncrypterState(state:dict) -> Encrypter:
+    if state.get("format") != "P4PCore-Encrypter-v1":
+        raise ValueError("Unsupported or legacy Encrypter state.")
+    encrypter = Encrypter(
         state["amIFirstNodeToHello"],
         state["encryptSeqWindowSize"],
         state["encryptSeqLimits"],
     )
-    encrypter._myX25519PrivateKey = X25519PrivateKey.from_private_bytes(
-        state["myX25519PrivateKeyBytes"]
+    encrypter._salt = state["salt"]
+    encrypter._sharedSecret = state["sharedSecret"]
+    encrypter._chachaKey = ChaCha20Poly1305(
+        HKDF(
+            algorithm=SHA256(),
+            length=32,
+            salt=encrypter._salt,
+            info=CHACHA20_POLY1305_KEY_INFO,
+        ).derive(encrypter._sharedSecret)
     )
-    encrypter._myX25519PublicKeyBytes = (
-        encrypter._myX25519PrivateKey.public_key().public_bytes_raw()
-    )
-    encrypter.salt = state["salt"]
-    encrypter.otherPartyX25519PublicKeyBytes = state["otherPartyX25519PublicKeyBytes"]
-    encrypter.derive()
     encrypter._seq = state["seq"]
     encrypter._otherPartySeq = state["otherPartySeq"]
     encrypter._otherPartySeqBitmap = state["otherPartySeqBitmap"]
+    encrypter._encryptNoncePrefix = state["encryptNoncePrefix"]
+    encrypter._decryptNoncePrefix = state["decryptNoncePrefix"]
+    encrypter._encryptSeqWindowMask = (1 << state["encryptSeqWindowSize"]) - 1
     return encrypter
 
 
@@ -144,12 +161,12 @@ class SessionDistributor:
         payload = {
             "addr": addr,
             "generation": generation,
-            "publicKeyBytes": secureNet._confirmedAddrsToEd25519PublicKeys[addr].publicKeyBytes,
+            "publicKeyBytes": secureNet.confirmedAddrsToPublicKeys[addr].publicKeyBytes,
             "virtualIp": virtualIp,
             "node": None if node is None else (
                 node.ip,
                 node.port,
-                node.hashableEd25519PublicKey.publicKeyBytes
+                node.publicKey.publicKeyBytes
             ),
             "encrypterState": exportEncrypterState(encrypter),
         }
@@ -305,7 +322,7 @@ def installSession(vpn, payload:dict) -> None:
     secureNet = vpn._runner.secureNet
     addr = payload["addr"]
     secureNet._encrypters[addr] = importEncrypterState(payload["encrypterState"])
-    secureNet._confirmedAddrsToEd25519PublicKeys[addr] = HashableEd25519PublicKey(
+    secureNet._confirmedAddrsToMLDSA65PublicKeys[addr] = HashableMLDSA65PublicKey(
         payload["publicKeyBytes"]
     )
     nodeTuple = payload["node"]
@@ -314,7 +331,7 @@ def installSession(vpn, payload:dict) -> None:
         vpn._virtualIpToNode[payload["virtualIp"]] = NodeIdentify(
             ip=ip,
             port=port,
-            hashableEd25519PublicKey=HashableEd25519PublicKey(publicKeyBytes)
+            publicKey=HashableMLDSA65PublicKey(publicKeyBytes)
         )
 
 
@@ -322,7 +339,7 @@ def removeSession(vpn, payload:dict) -> None:
     secureNet = vpn._runner.secureNet
     addr = payload["addr"]
     secureNet._encrypters.pop(addr, None)
-    secureNet._confirmedAddrsToEd25519PublicKeys.pop(addr, None)
+    secureNet._confirmedAddrsToMLDSA65PublicKeys.pop(addr, None)
     for virtualIp, node in list(vpn._virtualIpToNode.items()):
         if node.addr == addr:
             vpn._virtualIpToNode.pop(virtualIp, None)

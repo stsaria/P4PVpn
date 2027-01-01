@@ -4,15 +4,17 @@
   "listenHostV4": "0.0.0.0",
   "listenHostV6": "::",
   "listenPort": 5000,
-  "nodeStateFile": "p4pvpn-nodes.json",
+  "nodeStateFile": "p4pvpn-nodes.txt",
   "workers": 0,
   "nodeStateIntervalSeconds": 10,
   "heartbeatIntervalSeconds": 5,
   "heartbeatTimeoutSeconds": 5,
   "heartbeatAcceptFailureCount": 3,
   "logLevel": "INFO",
-  "bootstrapNodes": ["replace-with-ip": 5000],
+  "bootstrapNodes": [
+    "replace-node-identify-id(with base64)"
+  ],
   "vpnPeerNodes": [
-    "replace-with-64-hexadecimal-characters"
+    "replace-peer's-public-key(with-3904-hexadecimal-characters)"
   ]
 }

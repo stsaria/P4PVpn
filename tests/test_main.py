@@ -1,8 +1,9 @@
 import json
+import sys
 
 import pytest
 
-from P4PCore.common.model.HashableEd25519PublicKey import HashableEd25519PublicKey
+from P4PCore.common.model.Signer import Signer
 from P4PCore.common.model.NodeIdentify import NodeIdentify
 
 from P4PVpn.__main__ import (
@@ -12,26 +13,76 @@ from P4PVpn.__main__ import (
     _loadOrGeneratePrivateKey,
     _saveNodes,
     _ensureConfigFile,
+    _nodeIdentifyToId,
     _workerTunName,
     createArgumentParser,
+    main,
 )
 
 
 def testArgumentParserAcceptsMultipleBootstrapNodesAndPublicKeys():
+    firstNode = NodeIdentify(
+        ip="::1",
+        port=4000,
+        publicKey=Signer(b"\x11" * 32).publicKey,
+    )
+    secondNode = NodeIdentify(
+        ip="127.0.0.1",
+        port=5000,
+        publicKey=Signer(b"\x12" * 32).publicKey,
+    )
     args = createArgumentParser().parse_args([
         "--bootstrapNode",
-        "[::1]:4000",
+        _nodeIdentifyToId(firstNode),
         "--bootstrapNode",
-        "127.0.0.1:5000",
+        _nodeIdentifyToId(secondNode),
         "--peerPublicKey",
-        "22" * 32,
+        Signer(b"\x22" * 32).publicKey.publicKeyBytes.hex(),
     ])
 
     assert args.bootstrapNode == [("::1", 4000), ("127.0.0.1", 5000)]
-    assert args.peerPublicKey[0].publicKeyBytes == bytes([0x22]) * 32
+    assert args.peerPublicKey[0].publicKeyBytes == Signer(b"\x22" * 32).publicKey.publicKeyBytes
 
 
-@pytest.mark.parametrize("value", ("127.0.0.1", "127.0.0.1:0", "[::1]4000"))
+def testManagementArgumentAliasesAreAvailable():
+    args = createArgumentParser().parse_args([
+        "-g",
+        "-b",
+        "127.0.0.1:4000",
+        "-n",
+        "base64-node-id",
+        "-p",
+        "22" * 1952,
+    ])
+
+    assert args.getPublicKey
+    assert args.addBootstrapNode == ["127.0.0.1:4000"]
+    assert args.addNode == ["base64-node-id"]
+    assert args.addPeerPublicKey == ["22" * 1952]
+
+
+def testGetPublicKeyManagementOptionDoesNotStartVpn(tmp_path, monkeypatch, capsys):
+    privateKeyPath = tmp_path / "private-key"
+    configPath = tmp_path / "config.json"
+    configPath.write_text(
+        json.dumps({"privateKeyFile": str(privateKeyPath)}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(sys, "argv", [
+        "P4PVpn",
+        "--configFile",
+        str(configPath),
+        "--getPublicKey",
+    ])
+
+    main()
+
+    assert capsys.readouterr().out.strip() == (
+        _loadOrGeneratePrivateKey(privateKeyPath).publicKey.publicKeyBytes.hex()
+    )
+
+
+@pytest.mark.parametrize("value", ("127.0.0.1", "not-base64", ""))
 def testArgumentParserRejectsInvalidBootstrapNode(value:str):
     with pytest.raises(SystemExit):
         createArgumentParser().parse_args(["--bootstrapNode", value])
@@ -63,7 +114,7 @@ def testWorkerTunNamesAreUniqueAndFitLinuxInterfaceLimit():
 def testConfigPeerNodesContainOnlyPublicKeys(tmp_path):
     configPath = tmp_path / "config.json"
     configPath.write_text(
-        '{"vpnPeerNodes": ["' + "33" * 32 + '"]}',
+        '{"vpnPeerNodes": ["' + Signer(b"\x33" * 32).publicKey.publicKeyBytes.hex() + '"]}',
         encoding="utf-8",
     )
     args = createArgumentParser().parse_args(["--configFile", str(configPath)])
@@ -71,14 +122,19 @@ def testConfigPeerNodesContainOnlyPublicKeys(tmp_path):
     args = _applyConfig(args)
 
     assert [key.publicKeyBytes for key in args.peerPublicKey] == [
-        bytes([0x33]) * 32
+        Signer(b"\x33" * 32).publicKey.publicKeyBytes
     ]
 
 
 def testConfigBootstrapNodesAreValidated(tmp_path):
+    nodeId = _nodeIdentifyToId(NodeIdentify(
+        ip="127.0.0.1",
+        port=4000,
+        publicKey=Signer(b"\x21" * 32).publicKey,
+    ))
     configPath = tmp_path / "config.json"
     configPath.write_text(
-        '{"bootstrapNodes": [["127.0.0.1", 4000]]}',
+        json.dumps({"bootstrapNodes": [nodeId]}),
         encoding="utf-8",
     )
     args = createArgumentParser().parse_args(["--configFile", str(configPath)])
@@ -86,7 +142,7 @@ def testConfigBootstrapNodesAreValidated(tmp_path):
     assert _applyConfig(args).bootstrapNodes == [("127.0.0.1", 4000)]
 
     configPath.write_text(
-        '{"bootstrapNodes": [["127.0.0.1", 70000]]}',
+        json.dumps({"bootstrapNodes": ["not-base64"]}),
         encoding="utf-8",
     )
     args = createArgumentParser().parse_args(["--configFile", str(configPath)])
@@ -141,10 +197,21 @@ def testNodeStateRoundTripUsesNodeIdentifyConverter(tmp_path):
     node = NodeIdentify(
         ip="127.0.0.1",
         port=4000,
-        hashableEd25519PublicKey=HashableEd25519PublicKey(bytes(32)),
+        publicKey=Signer(bytes(32)).publicKey,
     )
     path = tmp_path / "nodes.json"
 
     _saveNodes(path, {node})
 
     assert _loadNodes(path) == {node}
+
+
+def testInvalidNodeStateIsRejectedClearly(tmp_path):
+    path = tmp_path / "nodes.txt"
+    path.write_text(
+        "not-base64\n",
+        encoding="ascii",
+    )
+
+    with pytest.raises(ValueError, match="Node ID must be valid Base64"):
+        _loadNodes(path)

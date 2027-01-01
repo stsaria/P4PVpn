@@ -7,14 +7,16 @@ BIN_PATH="/usr/local/bin/p4pvpn"
 SRC_DIR="/opt/p4pvpn"
 STATE_DIR="/var/lib/p4pvpn"
 UNIT_PATH="/etc/systemd/system/p4pvpn.service"
+SERVICE_USER="${P4PVPN_USER:-p4pvpn}"
 
 MODE="binary"
 PURGE=0
 
 usage() {
-    echo "Usage: sudo ./install.sh [--source] [--uninstall [--purge]]"
+    echo "Usage: sudo ./install.sh [--source] [--binary] [--user NAME] [--uninstall [--purge]]"
     echo "  (default)    Install the released binary and the systemd unit."
     echo "  --source     Install from source (branch d) into a venv under $SRC_DIR."
+    echo "  --user NAME  Run P4PVpn as NAME (default: p4pvpn)."
     echo "  --uninstall  Stop, disable and remove the unit and the program."
     echo "  --purge      With --uninstall, also remove $STATE_DIR (config, keys, node state)."
 }
@@ -23,6 +25,11 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --source) MODE="source" ;;
         --binary) MODE="binary" ;;
+        --user)
+            [ $# -ge 2 ] || { echo "--user requires a name." >&2; exit 2; }
+            SERVICE_USER="$2"
+            shift
+            ;;
         --uninstall) MODE="uninstall" ;;
         --purge) PURGE=1 ;;
         -h|--help) usage; exit 0 ;;
@@ -36,6 +43,27 @@ if [ "$(id -u)" -ne 0 ]; then
     exit 1
 fi
 
+ensure_user() {
+    if [ "$SERVICE_USER" = "root" ]; then
+        return
+    fi
+    if ! getent passwd "$SERVICE_USER" >/dev/null; then
+        command -v useradd >/dev/null || {
+            echo "useradd is required to create $SERVICE_USER." >&2
+            exit 1
+        }
+        useradd --system --home-dir "$STATE_DIR" --shell /usr/sbin/nologin "$SERVICE_USER"
+    fi
+}
+
+run_as_user() {
+    if [ "$SERVICE_USER" = "root" ]; then
+        /bin/bash -c "$1"
+    else
+        su -s /bin/bash "$SERVICE_USER" -c "$1"
+    fi
+}
+
 write_unit() {
     local exec_start="$1"
     cat > "$UNIT_PATH" <<EOF
@@ -47,6 +75,7 @@ After=network-online.target
 
 [Service]
 Type=simple
+User=$SERVICE_USER
 ExecStart=$exec_start
 WorkingDirectory=$STATE_DIR
 StateDirectory=p4pvpn
@@ -54,6 +83,8 @@ Restart=on-failure
 RestartSec=5s
 TimeoutStopSec=20s
 NoNewPrivileges=true
+AmbientCapabilities=CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_NET_ADMIN
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
@@ -64,7 +95,12 @@ EOF
 }
 
 finish_install() {
+    ensure_user
     mkdir -p "$STATE_DIR"
+    if [ "$SERVICE_USER" != "root" ]; then
+        chown "$SERVICE_USER":"$(id -gn "$SERVICE_USER")" "$STATE_DIR"
+    fi
+    run_as_user "test -w '$STATE_DIR'"
     systemctl daemon-reload
     systemctl enable p4pvpn.service
     echo
@@ -110,6 +146,8 @@ install_source() {
     "$SRC_DIR/.venv/bin/pip" install --quiet --upgrade pip
     "$SRC_DIR/.venv/bin/pip" install --quiet -e "$SRC_DIR/src/P4PCore"
     "$SRC_DIR/.venv/bin/pip" install --quiet -e "$SRC_DIR/src/P4PVpn"
+    command -v setcap >/dev/null || { echo "setcap is required." >&2; exit 1; }
+    setcap cap_net_admin+ep "$SRC_DIR/.venv/bin/python3"
     write_unit "$SRC_DIR/.venv/bin/python -m P4PVpn"
     finish_install
 }
@@ -143,6 +181,8 @@ install_binary() {
         exit 1
     fi
     install -m 0755 "$tmp_dir/p4pvpn" "$BIN_PATH"
+    command -v setcap >/dev/null || { echo "setcap is required." >&2; exit 1; }
+    setcap cap_net_admin+ep "$BIN_PATH"
     write_unit "$BIN_PATH"
     finish_install
 }

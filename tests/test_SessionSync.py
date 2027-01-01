@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import pytest
 
 from P4PCore.P4PRunner import P4PRunner
-from P4PCore.core.model.X25519AndAesEncrypter import X25519AndAesgcmEncrypter
+from P4PCore.core.model.Encrypter import EncrypterOnFirstNode, EncrypterOnSecondNode
 from P4PCore.core.protocol.Protocol import ModeFlag, PacketFlag
 
 from P4PVpn.util.Ipc import (
@@ -84,17 +84,19 @@ def testSessionDistributorRoutesBySequenceModuloDataWorkerCount():
 
 def testSessionIsMarkedReadyAfterEveryWorkerAcknowledges():
     addr = ("127.0.0.1", 4000)
-    encrypter = X25519AndAesgcmEncrypter(True, 32)
-    peerEncrypter = X25519AndAesgcmEncrypter(False, 32)
-    encrypter.otherPartyX25519PublicKeyBytes = peerEncrypter.myX25519PublicKeyBytes
-    encrypter.derive()
-    publicKeyBytes = bytes([0x33]) * 32
+    encrypter = EncrypterOnFirstNode(32)
+    peerEncrypter = EncrypterOnSecondNode(encrypter.salt, 32)
+    encrypter.derive(peerEncrypter.derive(encrypter.myHybridKEMPublicKeyBytes))
+    publicKeyBytes = b"\x33" * 1952
     channels = [_FakeChannel(), _FakeChannel()]
     vpn = SimpleNamespace(
         _runner=SimpleNamespace(
             secureNet=SimpleNamespace(
                 _encrypters={addr: encrypter},
-                _confirmedAddrsToEd25519PublicKeys={
+                confirmedAddrsToPublicKeys={
+                    addr: SimpleNamespace(publicKeyBytes=publicKeyBytes)
+                },
+                _confirmedAddrsToMLDSA65PublicKeys={
                     addr: SimpleNamespace(publicKeyBytes=publicKeyBytes)
                 },
             )
@@ -203,10 +205,9 @@ def testDataWorkerWaitsForSessionReadinessBeforeDirectRouting():
 
 
 def testEncrypterIpcSnapshotPreservesSequenceState():
-    first = X25519AndAesgcmEncrypter(True, 32)
-    second = X25519AndAesgcmEncrypter(False, 32)
-    first.otherPartyX25519PublicKeyBytes = second.myX25519PublicKeyBytes
-    first.derive()
+    first = EncrypterOnFirstNode(32)
+    second = EncrypterOnSecondNode(first.salt, 32)
+    first.derive(second.derive(first.myHybridKEMPublicKeyBytes))
     first._seq = 12
     first._otherPartySeq = 9
     first._otherPartySeqBitmap = 0b10101
@@ -215,7 +216,33 @@ def testEncrypterIpcSnapshotPreservesSequenceState():
 
     assert imported._otherPartySeq == 9
     assert imported._otherPartySeqBitmap == 0b10101
+    assert imported._salt == first.salt
+    assert imported._sharedSecret == first._sharedSecret
+    assert imported._encryptNoncePrefix == first._encryptNoncePrefix
+    assert imported._decryptNoncePrefix == first._decryptNoncePrefix
     assert imported.encrypt(b"payload") == first.encrypt(b"payload")
+
+
+def testEncrypterIpcSnapshotRejectsLegacyState():
+    with pytest.raises(ValueError, match="Unsupported or legacy"):
+        importEncrypterState({
+            "myX25519PrivateKeyBytes": b"\x00" * 32,
+            "otherPartyX25519PublicKeyBytes": b"\x00" * 32,
+        })
+
+
+def testEncrypterIpcSnapshotPreservesReplayWindowAndNoncePrefix():
+    first = EncrypterOnFirstNode(32)
+    second = EncrypterOnSecondNode(first.salt, 32)
+    first.derive(second.derive(first.myHybridKEMPublicKeyBytes))
+    first._otherPartySeq = 10
+    first._otherPartySeqBitmap = 0b10101
+
+    imported = importEncrypterState(exportEncrypterState(first))
+
+    assert imported._decryptNoncePrefix == first._decryptNoncePrefix
+    assert imported._otherPartySeqBitmap == 0b10101
+    assert imported.decrypt(b"invalid", 10) is None
 
 
 @pytest.mark.asyncio

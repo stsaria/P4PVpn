@@ -34,9 +34,6 @@ class LinuxTunDevice:
             raise ValueError("mtu >= 1280")
         elif maxPacketsPerCallback <= 0:
             raise ValueError("maxPacketsPerCallback > 0")
-        elif os.geteuid() != 0:
-            raise PermissionError("You must create the instance with root permission.")
-
         self._ip:str = ip
         self._onRecvedFunc:Callable[[str, bytes], None] = onRecvedFunc
         self._prefixLen:int = prefixLen

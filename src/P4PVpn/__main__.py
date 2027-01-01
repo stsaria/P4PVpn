@@ -1,5 +1,7 @@
 import argparse
 import asyncio
+import base64
+import binascii
 import json
 import logging
 import os
@@ -11,13 +13,13 @@ from pathlib import Path
 from collections.abc import Callable
 
 from P4PCore.P4PRunner import P4PRunner
-from P4PCore.common.model.Ed25519Signer import Ed25519Signer
-from P4PCore.common.model.HashableEd25519PublicKey import HashableEd25519PublicKey
+from P4PCore.common.model.Signer import Signer
+from P4PCore.common.model.HashableMLDSA65PublicKey import HashableMLDSA65PublicKey
 from P4PCore.common.model.NodeIdentify import NodeIdentify
 from P4PCore.core.SecureNet import SecureNet
 from P4PCore.plugin.append.nodeDht.NodeDHT import NodeDHT
-from P4PCore.plugin.append.nodeGossiper.NodeGossiper import NodeGossiper
-from P4PCore.plugin.append.nodeGossiper.util.NodeIdentifyConverter import bytesToNodeIdentify, nodeIdentifyToBytes
+from P4PCore.plugin.append.nodeDht.util.NodeIdentifyConverter import bytesToNodeIdentify, nodeIdentifyToBytes
+from P4PCore.plugin.append.nodeDht.protocol.Protocol import NodeDHTPacketElementSize
 
 from P4PVpn.P4PVpn import P4PVpn
 from P4PVpn.kernel.LinuxRouteManager import LinuxRouteManager
@@ -34,6 +36,40 @@ from P4PVpn.util.SessionSync import (
     dataWorkerIpcLoop,
     dataWorkerPacketInterceptor,
 )
+
+
+def _nodeIdentifyToId(node:NodeIdentify) -> str:
+    return base64.b64encode(nodeIdentifyToBytes(node)).decode("ascii")
+
+
+def _nodeIdentifyFromId(value:str) -> NodeIdentify:
+    try:
+        nodeBytes = base64.b64decode(value, validate=True)
+    except (binascii.Error, ValueError) as e:
+        raise ValueError("Node ID must be valid Base64.") from e
+    expectedLength = (
+        NodeDHTPacketElementSize.IP_ADDR_FAMILY
+        + NodeDHTPacketElementSize.IP
+        + NodeDHTPacketElementSize.PORT
+        + NodeDHTPacketElementSize.ML_DSA_65_PUBLIC_KEY
+    )
+    if len(nodeBytes) != expectedLength:
+        raise ValueError("Node ID has an invalid serialized NodeIdentify length.")
+    node = bytesToNodeIdentify(nodeBytes)
+    if node is None or not node.ip or not node.port:
+        raise ValueError("Node ID must contain a reachable address and public key.")
+    return node
+
+
+def _parseBootstrapNode(value:str) -> tuple[str, int]:
+    try:
+        node = _nodeIdentifyFromId(value)
+        return node.addr
+    except ValueError as e:
+        try:
+            return _parseAddr(value)
+        except argparse.ArgumentTypeError:
+            raise argparse.ArgumentTypeError(str(e)) from e
 
 
 def _parseAddr(value:str) -> tuple[str, int]:
@@ -56,30 +92,30 @@ def _parseAddr(value:str) -> tuple[str, int]:
     return host, portNumber
 
 
-def _parsePublicKey(value:str) -> HashableEd25519PublicKey:
+def _parsePublicKey(value:str) -> HashableMLDSA65PublicKey:
     try:
         publicKeyBytes = bytes.fromhex(value)
-        if len(publicKeyBytes) != 32:
+        if len(publicKeyBytes) != 1952:
             raise ValueError
-        return HashableEd25519PublicKey(publicKeyBytes)
+        return HashableMLDSA65PublicKey(publicKeyBytes)
     except ValueError as e:
         raise argparse.ArgumentTypeError(
-            "The public key must be 32 bytes encoded as hexadecimal."
+            "The public key must be 1952 bytes encoded as hexadecimal."
         ) from e
 
 
-def _loadOrGeneratePrivateKey(path:Path) -> Ed25519Signer:
+def _loadOrGeneratePrivateKey(path:Path) -> Signer:
     if path.exists():
         try:
             privateKey = bytes.fromhex(path.read_text(encoding="ascii").strip())
             if len(privateKey) != 32:
                 raise ValueError
-            return Ed25519Signer(privateKey)
+            return Signer(privateKey)
         except (OSError, UnicodeError, ValueError) as e:
-            raise ValueError(f"{path} must contain a 32-byte hexadecimal private key.") from e
+            raise ValueError(f"{path} must contain a 32-byte hexadecimal ML-DSA-65 seed.") from e
 
     privateKey = secrets.token_bytes(32)
-    signer = Ed25519Signer(privateKey)
+    signer = Signer(privateKey)
     path.parent.mkdir(parents=True, exist_ok=True)
     temporaryPath = path.with_suffix(path.suffix + ".tmp")
     temporaryPath.write_text(
@@ -91,30 +127,25 @@ def _loadOrGeneratePrivateKey(path:Path) -> Ed25519Signer:
     return signer
 
 
-def _parsePrivateKey(value:str) -> Ed25519Signer:
+def _parsePrivateKey(value:str) -> Signer:
     try:
         privateKeyBytes = bytes.fromhex(value)
         if len(privateKeyBytes) != 32:
             raise ValueError
-        return Ed25519Signer(privateKeyBytes)
+        return Signer(privateKeyBytes)
     except ValueError as e:
         raise argparse.ArgumentTypeError(
-            "The private key must be 32 bytes encoded as hexadecimal."
+            "The private key seed must be 32 bytes encoded as hexadecimal."
         ) from e
 
 
-def _parseBootstrapNode(value:object) -> tuple[str, int]:
-    if (
-        not isinstance(value, (list, tuple))
-        or len(value) != 2
-        or not isinstance(value[0], str)
-        or not value[0]
-        or isinstance(value[1], bool)
-        or not isinstance(value[1], int)
-        or not 1 <= value[1] <= 65535
-    ):
-        raise ValueError("Invalid bootstrap node. Expected [host, port].")
-    return value[0], value[1]
+def _parseConfiguredBootstrapNode(value:object) -> tuple[str, int]:
+    if not isinstance(value, str):
+        raise ValueError("Invalid bootstrap node. Expected a Base64 NodeIdentify ID or host:port.")
+    try:
+        return _parseBootstrapNode(value)
+    except (ValueError, argparse.ArgumentTypeError) as e:
+        raise ValueError(f"Invalid bootstrap node: {e}") from e
 
 
 def _loadJson(path:Path) -> dict:
@@ -138,7 +169,7 @@ def _ensureConfigFile(path:Path) -> None:
                 "privateKeyFile": "p4pvpn-private-key",
                 "tunName": "tun0",
                 "workers": 0,
-                "nodeStateFile": "p4pvpn-nodes.json",
+                "nodeStateFile": "p4pvpn-nodes.txt",
                 "nodeStateIntervalSeconds": 10,
                 "sessionSyncIntervalSeconds": 0.2,
                 "ipcSpinLoops": 0,
@@ -162,35 +193,69 @@ def _ensureConfigFile(path:Path) -> None:
 
 
 def _loadNodes(path:Path) -> set[NodeIdentify]:
-    value = _loadJson(path)
     nodes = set()
-    for encodedNode in value.get("nodes", []):
-        node = bytesToNodeIdentify(bytes.fromhex(encodedNode))
-        if node is not None and node.ip and node.port:
-            nodes.add(node)
+    if not path.exists():
+        return nodes
+    for lineNumber, encodedNode in enumerate(
+        path.read_text(encoding="ascii").splitlines(),
+        start=1,
+    ):
+        if not encodedNode.strip():
+            continue
+        try:
+            nodes.add(_nodeIdentifyFromId(encodedNode.strip()))
+        except ValueError as e:
+            raise ValueError(f"{path}:{lineNumber}: {e}") from e
     return nodes
 
 
 def _saveNodes(path:Path, nodes:set[NodeIdentify]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporaryPath = path.with_suffix(path.suffix + ".tmp")
-    value = {
-        "nodes": sorted(
-            nodeIdentifyToBytes(node).hex()
-            for node in nodes
-            if node.ip and node.port
-        )
-    }
-    with temporaryPath.open("w", encoding="utf-8") as file:
-        json.dump(value, file, indent=2)
-        file.write("\n")
+    ids = sorted(
+        _nodeIdentifyToId(node)
+        for node in nodes
+        if node.ip and node.port
+    )
+    temporaryPath.write_text(
+        "".join(f"{nodeId}\n" for nodeId in ids),
+        encoding="ascii",
+    )
+    os.chmod(temporaryPath, 0o600)
     temporaryPath.replace(path)
 
 
 def createArgumentParser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Run a P4P IPv6 overlay VPN.")
+    parser.add_argument(
+        "--getPublicKey",
+        "-g",
+        action="store_true",
+        help="Print this node's ML-DSA-65 public key and exit.",
+    )
+    parser.add_argument(
+        "--addBootstrapNode",
+        "-b",
+        action="append",
+        default=[],
+        help="Add a bootstrap node (Base64 NodeIdentify ID or host:port) to the config.",
+    )
+    parser.add_argument(
+        "--addNode",
+        "-n",
+        action="append",
+        default=[],
+        help="Add a DHT node ID to node state.",
+    )
+    parser.add_argument(
+        "--addPeerPublicKey",
+        "-p",
+        action="append",
+        default=[],
+        help="Add an allowed ML-DSA-65 peer public key to the config.",
+    )
     parser.add_argument("--configFile", type=Path, default=Path("p4pvpn-config.json"))
-    parser.add_argument("--nodeStateFile", type=Path, default=Path("p4pvpn-nodes.json"))
+    parser.add_argument("--nodeStateFile", type=Path, default=Path("p4pvpn-nodes.txt"))
     parser.add_argument("--privateKeyFile", type=Path, default=Path("p4pvpn-private-key"))
     parser.add_argument("--tunName", default="tun0")
     parser.add_argument("--workers", type=int, default=0)
@@ -199,7 +264,7 @@ def createArgumentParser() -> argparse.ArgumentParser:
     parser.add_argument("--sessionSyncIntervalSeconds", type=float, default=0.2)
     parser.add_argument("--ipcSpinLoops", type=int, default=0)
     parser.add_argument("--nodeStateIntervalSeconds", type=float, default=10.0)
-    parser.add_argument("--bootstrapNode", action="append", type=_parseAddr, default=[])
+    parser.add_argument("--bootstrapNode", action="append", type=_parseBootstrapNode, default=[])
     parser.add_argument("--peerPublicKey", action="append", type=_parsePublicKey, default=[])
     parser.add_argument("--privateKey", type=_parsePrivateKey, default=None)
     parser.add_argument("--listenHostV4", default="0.0.0.0")
@@ -211,6 +276,36 @@ def createArgumentParser() -> argparse.ArgumentParser:
     parser.add_argument("--magicStr", default="P4P6")
     parser.add_argument("--logLevel", default="INFO", choices=("DEBUG", "INFO", "WARNING", "ERROR"))
     return parser
+
+
+def _updateConfigList(args:argparse.Namespace) -> None:
+    config = _loadJson(args.configFile)
+    configBootstrapNodes = config.setdefault("bootstrapNodes", [])
+    for value in args.addBootstrapNode:
+        try:
+            _parseBootstrapNode(value)
+        except argparse.ArgumentTypeError as e:
+            raise ValueError(f"Invalid bootstrap node: {e}") from e
+        if value not in configBootstrapNodes:
+            configBootstrapNodes.append(value)
+    configPeerNodes = config.setdefault("vpnPeerNodes", [])
+    for value in args.addPeerPublicKey:
+        publicKey = _parsePublicKey(value)
+        publicKeyHex = publicKey.publicKeyBytes.hex()
+        if publicKeyHex not in configPeerNodes:
+            configPeerNodes.append(publicKeyHex)
+    args.configFile.parent.mkdir(parents=True, exist_ok=True)
+    temporaryPath = args.configFile.with_suffix(args.configFile.suffix + ".tmp")
+    temporaryPath.write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
+    os.chmod(temporaryPath, 0o600)
+    temporaryPath.replace(args.configFile)
+
+
+def _addNodesToState(path:Path, nodeIds:list[str]) -> None:
+    nodes = _loadNodes(path)
+    for nodeId in nodeIds:
+        nodes.add(_nodeIdentifyFromId(nodeId))
+    _saveNodes(path, nodes)
 
 
 def _applyConfig(args:argparse.Namespace) -> argparse.Namespace:
@@ -245,7 +340,7 @@ def _applyConfig(args:argparse.Namespace) -> argparse.Namespace:
     if "nodeStateFile" in config:
         args.nodeStateFile = Path(config["nodeStateFile"])
     args.bootstrapNodes = [
-        _parseBootstrapNode(addr)
+        _parseConfiguredBootstrapNode(addr)
         for addr in config.get("bootstrapNodes", [])
     ]
     args.peerPublicKey = [
@@ -255,10 +350,15 @@ def _applyConfig(args:argparse.Namespace) -> argparse.Namespace:
     return args
 
 
-async def _saveNodesLoop(nodeGossiper:NodeGossiper, path:Path, intervalSeconds:float) -> None:
+async def _saveNodesLoop(dht:NodeDHT, path:Path, intervalSeconds:float) -> None:
     while True:
         await asyncio.sleep(intervalSeconds)
-        _saveNodes(path, nodeGossiper.nodeIdentifies)
+        nodes = {
+            node
+            for bucket in dht.routingTable.values()
+            for node in bucket
+        }
+        _saveNodes(path, nodes)
 
 
 def _resolveWorkerCount(workers:int) -> int:
@@ -351,7 +451,7 @@ async def _dataWorkerRun(
         f"%(asctime)s %(levelname)s %(name)s [worker{args.workerIndex}]: %(message)s"
     ))
     runner = P4PRunner(
-        ed25519Signer=args.privateKey,
+        signer=args.privateKey,
         loggerHandlers=[handler],
         netV4ListeningAddr=(args.listenHostV4, args.listenPort),
         netV6ListeningAddr=(args.listenHostV6, args.listenPort),
@@ -360,11 +460,9 @@ async def _dataWorkerRun(
     )
     logger = runner.getLogger("P4PVpn", level=getattr(logging, args.logLevel))
     nodeDht = NodeDHT(runner, set())
-    nodeGossiper = NodeGossiper(runner, bootstrapNodes=set())
     vpn = P4PVpn(
         runner,
         nodeDht,
-        nodeGossiper,
         networksNodePublicKeys=set(args.peerPublicKey),
         tunName=tunName,
         logger=logger
@@ -553,7 +651,7 @@ async def amain(
     handler.setFormatter(logging.Formatter(logFormat))
 
     runner = P4PRunner(
-        ed25519Signer=args.privateKey,
+        signer=args.privateKey,
         loggerHandlers=[handler],
         netV4ListeningAddr=(args.listenHostV4, args.listenPort),
         netV6ListeningAddr=(args.listenHostV6, args.listenPort),
@@ -561,30 +659,30 @@ async def amain(
         magic=args.magicStr.encode("UTF-8")
     )
     p4pVpnLogger = runner.getLogger("P4PVpn", level=getattr(logging, args.logLevel))
+    if os.geteuid() == 0:
+        p4pVpnLogger.warning(
+            "P4PVpn is running as root. Prefer a non-root user with "
+            "Linux capability cap_net_admin on the Python executable."
+        )
 
-    p4pVpnLogger.info(
-        "Ed25519 public key: %s",
+    p4pVpnLogger.debug(
+        "ML-DSA-65 public key: %s",
         args.privateKey.publicKey.publicKeyBytes.hex(),
     )
     p4pVpnLogger.info(
         "Virtual IP: %s",
-        AddrConverter.ed25519PublicKeyToIp(args.privateKey.publicKey),
+        AddrConverter.publicKeyToIp(args.privateKey.publicKey),
     )
 
     dht = NodeDHT(
         runner,
         bootstrapNodes
     )
-    nodeGossiper = NodeGossiper(
-        runner,
-        bootstrapNodes=bootstrapNodes
-    )
     for node in stateNodes:
-        nodeGossiper.addNode(node, pingAndAddCallback=lambda: None)
+        dht.addNode(node)
     vpn = P4PVpn(
         runner,
         dht,
-        nodeGossiper,
         heartbeatIntervalSeconds=args.heartbeatIntervalSeconds,
         heartbeatTimeoutSeconds=args.heartbeatTimeoutSeconds,
         networksNodePublicKeys=args.peerPublicKey,
@@ -603,7 +701,7 @@ async def amain(
             except NotImplementedError:
                 pass
     saveTask = asyncio.create_task(
-        _saveNodesLoop(nodeGossiper, args.nodeStateFile, args.nodeStateIntervalSeconds)
+        _saveNodesLoop(dht, args.nodeStateFile, args.nodeStateIntervalSeconds)
     )
     try:
         await vpn.begin()
@@ -615,13 +713,28 @@ async def amain(
     finally:
         saveTask.cancel()
         await asyncio.gather(saveTask, return_exceptions=True)
-        _saveNodes(args.nodeStateFile, nodeGossiper.nodeIdentifies)
+        _saveNodes(
+            args.nodeStateFile,
+            {
+                node
+                for bucket in dht.routingTable.values()
+                for node in bucket
+            },
+        )
         await vpn.end()
 
 def main() -> None:
     args = createArgumentParser().parse_args()
     _ensureConfigFile(args.configFile)
+    if args.addBootstrapNode or args.addPeerPublicKey:
+        _updateConfigList(args)
     appliedArgs = _applyConfig(args)
+    if args.addNode:
+        _addNodesToState(appliedArgs.nodeStateFile, args.addNode)
+    if args.getPublicKey:
+        signer = appliedArgs.privateKey or _loadOrGeneratePrivateKey(appliedArgs.privateKeyFile)
+        print(signer.publicKey.publicKeyBytes.hex())
+        return
     appliedArgs.workers = _resolveWorkerCount(appliedArgs.workers)
     if appliedArgs.workers <= 1:
         asyncio.run(amain(args))
