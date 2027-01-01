@@ -1,11 +1,11 @@
 import json
 import sys
+from types import SimpleNamespace
 
 import pytest
 
 from P4PCore.common.model.Signer import Signer
 from P4PCore.common.model.NodeIdentify import NodeIdentify
-from P4PCore.plugin.append.nodeDht.util.NodeIdentifyConverter import nodeIdentifyToBytes
 
 from P4PVpn.__main__ import (
     _applyConfig,
@@ -19,6 +19,34 @@ from P4PVpn.__main__ import (
     createArgumentParser,
     main,
 )
+
+
+@pytest.mark.asyncio
+async def testAutomaticListenPortIsResolvedBeforeRunnerCreation(monkeypatch):
+    args = SimpleNamespace(
+        configFile=None,
+        listenHostV4="127.0.0.1",
+        listenHostV6="::1",
+        listenPort=0,
+        nodeStateIntervalSeconds=0,
+    )
+    monkeypatch.setattr(
+        "P4PVpn.__main__.findFreeUdpPort",
+        lambda hostV4, hostV6: 12345,
+    )
+    monkeypatch.setattr(
+        "P4PVpn.__main__._ensureConfigFile",
+        lambda path: None,
+    )
+    monkeypatch.setattr(
+        "P4PVpn.__main__._applyConfig",
+        lambda value: value,
+    )
+
+    with pytest.raises(ValueError, match="nodeStateIntervalSeconds > 0"):
+        await amain(args)
+
+    assert args.listenPort == 12345
 
 
 def testArgumentParserAcceptsMultipleBootstrapNodesAndPublicKeys():
@@ -213,19 +241,16 @@ def testConfigFileIsGeneratedOnlyWhenMissing(tmp_path):
     assert path.stat().st_mode & 0o777 == 0o600
 
 
-def testLegacyJsonNodeStateRoundTripUsesNodeIdentifyConverter(tmp_path):
+def testNodeStateIsAutomaticallyCreatedAndRoundTrips(tmp_path):
     node = NodeIdentify(
         ip="127.0.0.1",
         port=4000,
         publicKey=Signer(bytes(32)).publicKey,
     )
-    path = tmp_path / "nodes.json"
+    path = tmp_path / "nodes"
 
-    path.write_text(
-        json.dumps({"nodes": [nodeIdentifyToBytes(node).hex()]}),
-        encoding="utf-8",
-    )
-    assert _loadNodes(path) == {node}
+    assert not path.exists()
+    assert _loadNodes(path) == set()
 
     _saveNodes(path, {node})
 
@@ -233,7 +258,7 @@ def testLegacyJsonNodeStateRoundTripUsesNodeIdentifyConverter(tmp_path):
 
 
 def testInvalidNodeStateIsRejectedClearly(tmp_path):
-    path = tmp_path / "nodes.txt"
+    path = tmp_path / "nodes"
     path.write_text(
         "not-base64\n",
         encoding="ascii",

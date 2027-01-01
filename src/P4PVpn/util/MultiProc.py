@@ -68,7 +68,7 @@ def createReusePortSockets(
     if rcvBufBytes <= 0:
         raise ValueError("rcvBufBytes > 0")
 
-    for _ in range(100):
+    for _ in range(1024, 65536):
         sockV4 = socket.socket(AF_INET, SOCK_DGRAM)
         sockV6 = None
         try:

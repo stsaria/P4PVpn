@@ -28,6 +28,7 @@ from P4PVpn.util.Ipc import IpcChannel, MSG_SECURE_OUT
 from P4PVpn.util.MultiProc import (
     createReusePortSockets,
     createWorkerIpcSockets,
+    findFreeUdpPort,
     routeSyncLoop,
 )
 from P4PVpn.util.SessionSync import (
@@ -169,7 +170,7 @@ def _ensureConfigFile(path:Path) -> None:
                 "privateKeyFile": "p4pvpn-private-key",
                 "tunName": "tun0",
                 "workers": 0,
-                "nodeStateFile": "p4pvpn-nodes.txt",
+                "nodeStateFile": "p4pvpn-nodes",
                 "nodeStateIntervalSeconds": 10,
                 "sessionSyncIntervalSeconds": 0.2,
                 "ipcSpinLoops": 0,
@@ -178,7 +179,7 @@ def _ensureConfigFile(path:Path) -> None:
                 "heartbeatAcceptFailureCount": 3,
                 "listenHostV4": "0.0.0.0",
                 "listenHostV6": "::",
-                "listenPort": 0,
+                "listenPort": 15389,
                 "logLevel": "INFO",
                 "magicStr": "P4P7",
                 "bootstrapNodes": [],
@@ -193,20 +194,6 @@ def _ensureConfigFile(path:Path) -> None:
 
 
 def _loadNodes(path:Path) -> set[NodeIdentify]:
-    if path.suffix.lower() == ".json":
-        value = _loadJson(path)
-        nodes = set()
-        for encodedNode in value.get("nodes", []):
-            if not isinstance(encodedNode, str):
-                continue
-            try:
-                node = bytesToNodeIdentify(bytes.fromhex(encodedNode))
-            except ValueError:
-                continue
-            if node is not None and node.ip and node.port:
-                nodes.add(node)
-        return nodes
-
     nodes = set()
     if not path.exists():
         return nodes
@@ -226,21 +213,6 @@ def _loadNodes(path:Path) -> set[NodeIdentify]:
 def _saveNodes(path:Path, nodes:set[NodeIdentify]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporaryPath = path.with_suffix(path.suffix + ".tmp")
-    if path.suffix.lower() == ".json":
-        value = {
-            "nodes": sorted(
-                nodeIdentifyToBytes(node).hex()
-                for node in nodes
-                if node.ip and node.port
-            )
-        }
-        with temporaryPath.open("w", encoding="utf-8") as file:
-            json.dump(value, file, indent=2)
-            file.write("\n")
-        os.chmod(temporaryPath, 0o600)
-        temporaryPath.replace(path)
-        return
-
     ids = sorted(
         _nodeIdentifyToId(node)
         for node in nodes
@@ -284,7 +256,7 @@ def createArgumentParser() -> argparse.ArgumentParser:
         help="Add an allowed ML-DSA-65 peer public key to the config.",
     )
     parser.add_argument("--configFile", type=Path, default=Path("p4pvpn-config.json"))
-    parser.add_argument("--nodeStateFile", type=Path, default=Path("p4pvpn-nodes.txt"))
+    parser.add_argument("--nodeStateFile", type=Path, default=Path("p4pvpn-nodes"))
     parser.add_argument("--privateKeyFile", type=Path, default=Path("p4pvpn-private-key"))
     parser.add_argument("--tunName", default="tun0")
     parser.add_argument("--workers", type=int, default=0)
@@ -670,6 +642,8 @@ async def amain(
 ) -> None:
     _ensureConfigFile(args.configFile)
     args = _applyConfig(args)
+    if args.listenPort == 0:
+        args.listenPort = findFreeUdpPort(args.listenHostV4, args.listenHostV6)
     if args.nodeStateIntervalSeconds <= 0:
         raise ValueError("nodeStateIntervalSeconds > 0")
     if args.privateKey is None:
