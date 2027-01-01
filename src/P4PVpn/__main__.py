@@ -334,7 +334,12 @@ def _applyConfig(args:argparse.Namespace) -> argparse.Namespace:
         if name in config:
             setattr(args, name, config[name])
     if "privateKey" in config:
-        args.privateKey = _parsePrivateKey(config["privateKey"])
+        configuredPrivateKey = config["privateKey"]
+        args.privateKey = (
+            None
+            if configuredPrivateKey is None or configuredPrivateKey == ""
+            else _parsePrivateKey(configuredPrivateKey)
+        )
     if "privateKeyFile" in config:
         args.privateKeyFile = Path(config["privateKeyFile"])
     if "nodeStateFile" in config:

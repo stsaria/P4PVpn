@@ -11,11 +11,13 @@ SERVICE_USER="${P4PVPN_USER:-p4pvpn}"
 
 MODE="binary"
 PURGE=0
+PRERELEASE=0
 
 usage() {
-    echo "Usage: sudo ./install.sh [--source] [--binary] [--user NAME] [--uninstall [--purge]]"
+    echo "Usage: sudo ./install.sh [--source] [--binary] [--prerelease] [--user NAME] [--uninstall [--purge]]"
     echo "  (default)    Install the released binary and the systemd unit."
     echo "  --source     Install from source (branch d) into a venv under $SRC_DIR."
+    echo "  --prerelease Install the latest pre-release binary."
     echo "  --user NAME  Run P4PVpn as NAME (default: p4pvpn)."
     echo "  --uninstall  Stop, disable and remove the unit and the program."
     echo "  --purge      With --uninstall, also remove $STATE_DIR (config, keys, node state)."
@@ -25,6 +27,7 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --source) MODE="source" ;;
         --binary) MODE="binary" ;;
+        --prerelease) PRERELEASE=1 ;;
         --user)
             [ $# -ge 2 ] || { echo "--user requires a name." >&2; exit 2; }
             SERVICE_USER="$2"
@@ -147,7 +150,11 @@ install_source() {
     "$SRC_DIR/.venv/bin/pip" install --quiet -e "$SRC_DIR/src/P4PCore"
     "$SRC_DIR/.venv/bin/pip" install --quiet -e "$SRC_DIR/src/P4PVpn"
     command -v setcap >/dev/null || { echo "setcap is required." >&2; exit 1; }
-    setcap cap_net_admin+ep "$SRC_DIR/.venv/bin/python3"
+    local python_path="$SRC_DIR/.venv/bin/python3"
+    if [ -L "$python_path" ]; then
+        cp --remove-destination "$(readlink -f "$python_path")" "$python_path"
+    fi
+    setcap cap_net_admin+ep "$python_path"
     write_unit "$SRC_DIR/.venv/bin/python -m P4PVpn"
     finish_install
 }
@@ -157,12 +164,32 @@ install_binary() {
     local tmp_dir url
     tmp_dir="$(mktemp -d)"
     trap 'rm -rf "$tmp_dir"' RETURN
-    echo "Fetching the latest release of $REPO ..."
-    url="$(curl -fsSL "https://api.github.com/repos/$REPO/releases/latest" \
-        | grep -o "\"browser_download_url\": *\"[^\"]*$ASSET\"" \
-        | head -n 1 | cut -d '"' -f 4)"
+    if [ "$PRERELEASE" -eq 1 ]; then
+        command -v python3 >/dev/null || { echo "python3 is required for --prerelease." >&2; exit 1; }
+        echo "Fetching the latest pre-release of $REPO ..."
+        url="$(curl -fsSL "https://api.github.com/repos/$REPO/releases?per_page=100" \
+            | python3 -c '
+import json
+import sys
+
+asset = sys.argv[1]
+for release in json.load(sys.stdin):
+    if release.get("draft") or not release.get("prerelease"):
+        continue
+    for item in release.get("assets", []):
+        if item.get("name") == asset:
+            print(item["browser_download_url"])
+            raise SystemExit
+raise SystemExit(1)
+' "$ASSET")" || url=""
+    else
+        echo "Fetching the latest release of $REPO ..."
+        url="$(curl -fsSL "https://api.github.com/repos/$REPO/releases/latest" \
+            | grep -o "\"browser_download_url\": *\"[^\"]*$ASSET\"" \
+            | head -n 1 | cut -d '"' -f 4)"
+    fi
     if [ -z "$url" ]; then
-        echo "Could not find asset $ASSET in the latest release." >&2
+        echo "Could not find asset $ASSET in the selected release." >&2
         echo "Falling back to a source install." >&2
         install_source
         return

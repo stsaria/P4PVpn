@@ -94,6 +94,25 @@ def testArgumentParserAcceptsPrivateKey():
     assert args.privateKey.publicKey.publicKeyBytes
 
 
+@pytest.mark.parametrize("value", (None, ""))
+def testEmptyConfiguredPrivateKeyUsesGeneratedSeed(tmp_path, value):
+    configPath = tmp_path / "config.json"
+    privateKeyPath = tmp_path / "private-key"
+    configPath.write_text(
+        json.dumps({
+            "privateKey": value,
+            "privateKeyFile": str(privateKeyPath),
+        }),
+        encoding="utf-8",
+    )
+    args = createArgumentParser().parse_args(["--configFile", str(configPath)])
+
+    args = _applyConfig(args)
+    assert args.privateKey is None
+    assert _loadOrGeneratePrivateKey(args.privateKeyFile).publicKey.publicKeyBytes
+    assert privateKeyPath.exists()
+
+
 def testArgumentParserAcceptsTunName():
     args = createArgumentParser().parse_args(["--tunName", "p4p0"])
 
