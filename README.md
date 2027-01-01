@@ -27,12 +27,14 @@ Useful installer options:
 ```bash
 sudo ./install.sh --user NAME
 sudo ./install.sh --source
+sudo ./install.sh --prerelease
 sudo ./install.sh --uninstall
 sudo ./install.sh --uninstall --purge
 sudo ./install.sh --help
 ```
 
 `--source` installs P4PVpn from the `d` branch under `/opt/p4pvpn`.
+`--prerelease` installs the latest GitHub pre-release binary.
 `--uninstall --purge` removes runtime files; without `--purge`, they are kept.
 
 ## Configuration
@@ -40,13 +42,16 @@ sudo ./install.sh --help
 The configuration file is JSON. Common settings:
 
 - `listenHostV4`, `listenHostV6`, and `listenPort`: UDP bind addresses and
-  port. Configure the port and firewall so peers can reach this node.
+  port. `listenPort: 0` selects an available UDP port automatically.
+  Configure the selected port and firewall so peers can reach this node.
 - `bootstrapNodes`: Base64-encoded NodeIdentify IDs or `host:port` values used
   for initial node discovery.
 - `vpnPeerNodes`: allowed ML-DSA-65 public keys (3904 hexadecimal characters,
   or 1952 bytes). Bootstrap addresses alone do not authorize a peer.
 - `privateKeyFile` and `nodeStateFile`: paths for the private key and
-  persisted discovery state.
+  persisted discovery state. If `privateKey` is empty or omitted, P4PVpn
+  generates and stores an ML-DSA-65 seed in `privateKeyFile`. The default
+  node-state file is `p4pvpn-nodes.txt`.
 - `tunName`: TUN interface name in single-worker mode. In multi-worker mode it
   is used as the name prefix; each data worker gets a process-specific name.
 - `workers`: `0` selects the number of CPUs available to the process;
